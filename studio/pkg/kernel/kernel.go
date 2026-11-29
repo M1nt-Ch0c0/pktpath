@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,10 +15,13 @@ import (
 
 // HostServices exposes safe host primitives that built-in plugins can inject.
 type HostServices struct {
-	AppDir       string
-	PluginsDir   string
-	SessionsRoot string
-	Extra        map[string]any
+	AppDir        string
+	PluginsDir    string
+	SessionsRoot  string
+	AnalyzerHost  *CordisAnalyzerHost  // nil preserves the original Go-only path (legacy F01)
+	PluginRuntime *CordisPluginRuntime // new-preview in-process module host; nil rejects entrypoint.module
+	LifecycleHost *CordisLifecycleHost // F02 optional shared metadata graph; nil = no Node
+	Extra         map[string]any
 }
 
 // RegisteredExtension binds an extension payload to the plugin that registered it.
@@ -25,6 +29,7 @@ type RegisteredExtension struct {
 	PluginID string
 	Point    string
 	Value    any
+	owner    *PluginContext // candidate generation-owned handle, never JSON
 }
 
 // PluginContext is a Cordis-inspired effect scope for a single plugin activation.
@@ -33,12 +38,13 @@ type RegisteredExtension struct {
 type PluginContext struct {
 	kernel   *Kernel
 	pluginID string
+	staging  *cordisScope
 
-	mu          sync.Mutex
-	disposers   []func()
-	extPoints   []string
-	services    []string
-	disposed    bool
+	mu        sync.Mutex
+	disposers []func() error
+	extPoints []string
+	services  []string
+	disposed  bool
 }
 
 // PluginID returns the owning plugin ID.
@@ -49,30 +55,42 @@ func (c *PluginContext) Host() HostServices { return c.kernel.host }
 
 // Provide registers a named service in the microkernel and auto-removes it on dispose.
 func (c *PluginContext) Provide(name string, impl any) {
+	if c.staging != nil {
+		c.staging.provide(name, impl)
+		return
+	}
 	c.kernel.mu.Lock()
 	c.kernel.services[name] = serviceEntry{pluginID: c.pluginID, impl: impl}
 	c.kernel.mu.Unlock()
 
 	c.mu.Lock()
 	c.services = append(c.services, name)
-	c.disposers = append(c.disposers, func() {
+	c.disposers = append(c.disposers, func() error {
 		c.kernel.mu.Lock()
 		if cur, ok := c.kernel.services[name]; ok && cur.pluginID == c.pluginID {
 			delete(c.kernel.services, name)
 		}
 		c.kernel.mu.Unlock()
+		return nil
 	})
 	c.mu.Unlock()
 }
 
 // Inject resolves a service provided by another plugin or host.
 func (c *PluginContext) Inject(name string) (any, bool) {
+	if c.staging != nil {
+		return c.staging.inject(name)
+	}
 	return c.kernel.Service(name)
 }
 
 // RegisterExtension contributes an extension to any open-ended extension point.
 // Automatically rolled back when the plugin scope is disposed.
 func (c *PluginContext) RegisterExtension(point string, value any) {
+	if c.staging != nil {
+		c.staging.extension(point, value)
+		return
+	}
 	c.kernel.mu.Lock()
 	c.kernel.extensions[point] = append(c.kernel.extensions[point], RegisteredExtension{
 		PluginID: c.pluginID,
@@ -83,7 +101,7 @@ func (c *PluginContext) RegisterExtension(point string, value any) {
 
 	c.mu.Lock()
 	c.extPoints = append(c.extPoints, point)
-	c.disposers = append(c.disposers, func() {
+	c.disposers = append(c.disposers, func() error {
 		c.kernel.mu.Lock()
 		list := c.kernel.extensions[point]
 		kept := list[:0]
@@ -98,6 +116,7 @@ func (c *PluginContext) RegisterExtension(point string, value any) {
 			c.kernel.extensions[point] = kept
 		}
 		c.kernel.mu.Unlock()
+		return nil
 	})
 	c.mu.Unlock()
 }
@@ -107,34 +126,67 @@ func (c *PluginContext) OnDispose(fn func()) {
 	if fn == nil {
 		return
 	}
+	c.OnDisposeErr(func() error { fn(); return nil })
+}
+
+// OnDisposeErr registers a cleanup callback whose error is reported on deactivate.
+func (c *PluginContext) OnDisposeErr(fn func() error) {
+	if c.staging != nil {
+		if fn != nil {
+			_ = c.staging.cleanup(func(context.Context) error { return fn() })
+		}
+		return
+	}
+	if fn == nil {
+		return
+	}
 	c.mu.Lock()
 	c.disposers = append(c.disposers, fn)
 	c.mu.Unlock()
 }
 
-func (c *PluginContext) dispose() {
+func (c *PluginContext) dispose() error {
+	if c.staging != nil {
+		b := c.staging
+		h := b.owner
+		h.mu.Lock()
+		h.revokeLocked(b, "Go scope disposed")
+		h.mu.Unlock()
+		return nil
+	}
 	c.mu.Lock()
 	if c.disposed {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	c.disposed = true
-	fns := make([]func(), len(c.disposers))
+	fns := make([]func() error, len(c.disposers))
 	copy(fns, c.disposers)
 	c.disposers = nil
 	c.extPoints = nil
 	c.services = nil
 	c.mu.Unlock()
 
+	var errs []error
 	for i := len(fns) - 1; i >= 0; i-- {
 		func() {
-			defer func() { _ = recover() }()
-			fns[i]()
+			defer func() {
+				if r := recover(); r != nil {
+					errs = append(errs, fmt.Errorf("dispose panic: %v", r))
+				}
+			}()
+			if err := fns[i](); err != nil {
+				errs = append(errs, err)
+			}
 		}()
 	}
+	return errors.Join(errs...)
 }
 
 func (c *PluginContext) summary() (points []string, services []string) {
+	if c.staging != nil {
+		return c.staging.summary()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	seenP := map[string]bool{}
@@ -151,20 +203,22 @@ func (c *PluginContext) summary() (points []string, services []string) {
 }
 
 type serviceEntry struct {
+	owner    *PluginContext
 	pluginID string
 	impl     any
 }
 
 type pluginRecord struct {
-	plugin         Plugin
-	defaultEnabled bool
-	enabled        bool
-	active         bool
-	config         map[string]any
-	scope          *PluginContext
-	lastError      string
-	activatedAt    time.Time
-	order          int
+	plugin             Plugin
+	defaultEnabled     bool
+	enabled            bool
+	active             bool
+	config             map[string]any
+	scope              *PluginContext
+	lastError          string
+	activatedAt        time.Time
+	order              int
+	activationRevision uint64 // candidate-only publication fence
 }
 
 type persistedPluginEntry struct {
@@ -194,21 +248,24 @@ type PluginStatusView struct {
 
 // KernelSnapshot is the complete live state of the microkernel for the GUI.
 type KernelSnapshot struct {
-	Version         string             `json:"version"`
-	PluginsDir      string             `json:"plugins_dir"`
-	ConfigPath      string             `json:"config_path"`
-	TotalPlugins    int                `json:"total_plugins"`
-	ActivePlugins   int                `json:"active_plugins"`
-	BuiltinCount    int                `json:"builtin_count"`
-	ExternalCount   int                `json:"external_count"`
-	Plugins         []PluginStatusView `json:"plugins"`
-	Transports      []TransportSpec    `json:"transports"`
-	Collector       *CollectorSpec     `json:"collector,omitempty"`
-	CaptureModes    []CaptureModeSpec  `json:"capture_modes"`
-	Exporters       []ExporterSpec     `json:"exporters"`
-	Analyzers       []AnalyzerSpec     `json:"analyzers"`
-	UISlots         []UISlotSpec       `json:"ui_slots"`
-	Theme           *ThemeSpec         `json:"theme,omitempty"`
+	LifecycleHost    *CordisLifecycleSnapshot `json:"lifecycle_host,omitempty"`
+	AnalyzerHost     *AnalyzerHostSnapshot    `json:"analyzer_host,omitempty"`
+	PluginRuntime    *PluginRuntimeSnapshot   `json:"plugin_runtime,omitempty"`
+	Version          string                   `json:"version"`
+	PluginsDir       string                   `json:"plugins_dir"`
+	ConfigPath       string                   `json:"config_path"`
+	TotalPlugins     int                      `json:"total_plugins"`
+	ActivePlugins    int                      `json:"active_plugins"`
+	BuiltinCount     int                      `json:"builtin_count"`
+	ExternalCount    int                      `json:"external_count"`
+	Plugins          []PluginStatusView       `json:"plugins"`
+	Transports       []TransportSpec          `json:"transports"`
+	Collector        *CollectorSpec           `json:"collector,omitempty"`
+	CaptureModes     []CaptureModeSpec        `json:"capture_modes"`
+	Exporters        []ExporterSpec           `json:"exporters"`
+	Analyzers        []AnalyzerSpec           `json:"analyzers"`
+	UISlots          []UISlotSpec             `json:"ui_slots"`
+	Theme            *ThemeSpec               `json:"theme,omitempty"`
 	KernelExtSummary struct {
 		SockFields int `json:"sock_fields"`
 		SockMax    int `json:"sock_max"`
@@ -220,14 +277,16 @@ type KernelSnapshot struct {
 
 // Kernel is the central Cordis-style microkernel for PktPath Studio.
 type Kernel struct {
-	mu         sync.RWMutex
-	host       HostServices
-	configPath string
-	records    map[string]*pluginRecord
-	orderSeq   int
-	services   map[string]serviceEntry
-	extensions map[string][]RegisteredExtension
-	onChange   []func()
+	configDiskRevision uint64     // persistMu: detects other whole-file writers
+	persistMu          sync.Mutex // F02 single FS writer only; NOT activation/config rollback transaction
+	mu                 sync.RWMutex
+	host               HostServices
+	configPath         string
+	records            map[string]*pluginRecord
+	orderSeq           int
+	services           map[string]serviceEntry
+	extensions         map[string][]RegisteredExtension
+	onChange           []func()
 }
 
 // New creates a new microkernel instance.
@@ -303,7 +362,17 @@ func (k *Kernel) RegisterBuiltin(p Plugin, defaultEnabled bool) {
 // Start loads persisted configuration, discovers external plugin bundles, and
 // activates all enabled plugins in deterministic order.
 func (k *Kernel) Start() error {
-	persisted := k.readPersistedConfig()
+	persisted, startupErr := k.readCandidateStartupConfig()
+	if err := startupErr; err != nil {
+		k.mu.Lock()
+		for id, rec := range k.records {
+			if k.host.LifecycleHost.manages(id) {
+				rec.lastError = err.Error()
+			}
+		}
+		k.mu.Unlock()
+		return err
+	}
 
 	// Discover external plugins in PluginsDir (folders with manifest.json + legacy *.json).
 	_ = k.discoverExternalPlugins()
@@ -328,7 +397,21 @@ func (k *Kernel) Start() error {
 	ordered := k.sortedIDsLocked()
 	k.mu.Unlock()
 
+	if h := k.host.LifecycleHost; h != nil {
+		if err := h.start(k); err != nil {
+			k.mu.Lock()
+			for id, rec := range k.records {
+				if h.manages(id) {
+					rec.lastError = err.Error()
+				}
+			}
+			k.mu.Unlock()
+		}
+	}
 	for _, id := range ordered {
+		if k.host.LifecycleHost.manages(id) {
+			continue
+		}
 		k.mu.RLock()
 		en := k.records[id].enabled
 		k.mu.RUnlock()
@@ -341,11 +424,23 @@ func (k *Kernel) Start() error {
 
 // Shutdown cleanly disposes every active plugin scope.
 func (k *Kernel) Shutdown() {
+	if h := k.host.LifecycleHost; h != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = h.Close(ctx)
+		cancel()
+	}
 	k.mu.RLock()
 	ids := k.sortedIDsLocked()
 	k.mu.RUnlock()
 	for i := len(ids) - 1; i >= 0; i-- {
-		k.deactivatePlugin(ids[i])
+		if !k.host.LifecycleHost.manages(ids[i]) {
+			k.deactivatePlugin(ids[i])
+		}
+	}
+	if r := k.host.PluginRuntime; r != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = r.Close(ctx)
+		cancel()
 	}
 }
 
@@ -372,12 +467,17 @@ func (k *Kernel) sortedIDsLocked() []string {
 }
 
 func (k *Kernel) activatePlugin(id string) error {
+	if h := k.host.LifecycleHost; h.manages(id) {
+		return h.update(id, nil, nil, false)
+	}
 	k.mu.Lock()
 	rec, ok := k.records[id]
 	if !ok {
 		k.mu.Unlock()
 		return fmt.Errorf("plugin not found: %s", id)
 	}
+	rec.activationRevision++
+	revision := rec.activationRevision
 	oldScope := rec.scope
 	rec.scope = nil
 	rec.active = false
@@ -417,6 +517,11 @@ func (k *Kernel) activatePlugin(id string) error {
 	}
 
 	k.mu.Lock()
+	if k.host.AnalyzerHost != nil && (k.records[id] != rec || !rec.enabled || rec.activationRevision != revision) {
+		k.mu.Unlock()
+		scope.dispose()
+		return ErrAnalyzerStale
+	}
 	rec.scope = scope
 	rec.active = true
 	rec.lastError = ""
@@ -425,13 +530,18 @@ func (k *Kernel) activatePlugin(id string) error {
 	return nil
 }
 
-func (k *Kernel) deactivatePlugin(id string) {
+func (k *Kernel) deactivatePlugin(id string) error {
+	if h := k.host.LifecycleHost; h.manages(id) {
+		enabled := false
+		return h.update(id, &enabled, nil, false)
+	}
 	k.mu.Lock()
 	rec, ok := k.records[id]
 	if !ok {
 		k.mu.Unlock()
-		return
+		return nil
 	}
+	rec.activationRevision++
 	scope := rec.scope
 	rec.scope = nil
 	rec.active = false
@@ -439,13 +549,27 @@ func (k *Kernel) deactivatePlugin(id string) {
 	k.mu.Unlock()
 
 	if scope != nil {
-		scope.dispose()
+		if err := scope.dispose(); err != nil {
+			k.mu.Lock()
+			if cur, exists := k.records[id]; exists {
+				cur.lastError = err.Error()
+			}
+			k.mu.Unlock()
+			return err
+		}
 	}
+	return nil
 }
 
 // SetEnabled toggles a plugin on/off at runtime with full effect-scope rollback
 // and automatic dependent cascade (Cordis-style dependency lifecycle).
 func (k *Kernel) SetEnabled(id string, enabled bool) error {
+	if err := k.checkConfigCompatibility("control"); err != nil {
+		return err
+	}
+	if h := k.host.LifecycleHost; h.manages(id) {
+		return h.update(id, &enabled, nil, true)
+	}
 	k.mu.Lock()
 	rec, ok := k.records[id]
 	if !ok {
@@ -460,7 +584,7 @@ func (k *Kernel) SetEnabled(id string, enabled bool) error {
 		err = k.activatePlugin(id)
 		k.reconcileDependents()
 	} else {
-		k.deactivatePlugin(id)
+		err = k.deactivatePlugin(id)
 		k.reconcileDependents()
 	}
 	_ = k.savePersistedConfig()
@@ -474,6 +598,9 @@ func (k *Kernel) reconcileDependents() {
 	k.mu.RUnlock()
 
 	for _, id := range ids {
+		if k.host.LifecycleHost.manages(id) {
+			continue
+		}
 		k.mu.RLock()
 		rec := k.records[id]
 		if !rec.enabled {
@@ -512,6 +639,12 @@ func (k *Kernel) reconcileDependents() {
 
 // SetConfig validates, persists, and hot-reloads a plugin's configuration.
 func (k *Kernel) SetConfig(id string, raw map[string]any) (map[string]any, error) {
+	return k.SetConfigContext(context.Background(), id, raw)
+}
+func (k *Kernel) SetConfigContext(ctx context.Context, id string, raw map[string]any) (map[string]any, error) {
+	if err := k.checkConfigCompatibility("control"); err != nil {
+		return nil, err
+	}
 	k.mu.RLock()
 	rec, ok := k.records[id]
 	if !ok {
@@ -522,9 +655,21 @@ func (k *Kernel) SetConfig(id string, raw map[string]any) (map[string]any, error
 	wasEnabled := rec.enabled
 	k.mu.RUnlock()
 
+	if h := k.host.LifecycleHost; h.manages(id) && h.opts.ConfigTransactions {
+		if err := rejectCordisUnknownFields(schema, raw); err != nil {
+			return nil, err
+		}
+	}
 	norm, err := NormalizeAndValidate(schema, raw)
 	if err != nil {
 		return nil, err
+	}
+
+	if h := k.host.LifecycleHost; h.manages(id) {
+		if h.opts.ConfigTransactions {
+			return norm, h.configure(ctx, id, norm)
+		}
+		return norm, h.update(id, nil, norm, true)
 	}
 
 	k.mu.Lock()
@@ -547,6 +692,12 @@ func (k *Kernel) SetConfig(id string, raw map[string]any) (map[string]any, error
 
 // ResetConfig resets a plugin to its schema defaults and hot-reloads it.
 func (k *Kernel) ResetConfig(id string) (map[string]any, error) {
+	return k.ResetConfigContext(context.Background(), id)
+}
+func (k *Kernel) ResetConfigContext(ctx context.Context, id string) (map[string]any, error) {
+	if err := k.checkConfigCompatibility("control"); err != nil {
+		return nil, err
+	}
 	k.mu.RLock()
 	rec, ok := k.records[id]
 	if !ok {
@@ -555,11 +706,17 @@ func (k *Kernel) ResetConfig(id string) (map[string]any, error) {
 	}
 	defs := DefaultConfig(rec.plugin.Schema())
 	k.mu.RUnlock()
-	return k.SetConfig(id, defs)
+	return k.SetConfigContext(ctx, id, defs)
 }
 
 // Reload disposes and re-applies a plugin's current configuration.
 func (k *Kernel) Reload(id string) error {
+	if err := k.checkConfigCompatibility("control"); err != nil {
+		return err
+	}
+	if h := k.host.LifecycleHost; h.manages(id) {
+		return h.update(id, nil, nil, false)
+	}
 	k.mu.RLock()
 	rec, ok := k.records[id]
 	if !ok {
@@ -765,41 +922,8 @@ func (k *Kernel) MaterializeKernelPluginFiles() ([]string, error) {
 
 // AnalyzeSession runs all active analyzer plugins (built-in + external) and aggregates insights.
 func (k *Kernel) AnalyzeSession(ctx context.Context, in *AnalyzeInput) *AnalyzeOutput {
-	agg := &AnalyzeOutput{
-		Insights: []Insight{},
-		KPIs:     []ExtraKPI{},
-		Notes:    []string{},
-	}
-	for _, an := range k.Analyzers() {
-		if an.Run == nil {
-			continue
-		}
-		out, err := an.Run(ctx, in)
-		if err != nil {
-			agg.Notes = append(agg.Notes, fmt.Sprintf("[%s] %v", an.Name, err))
-			continue
-		}
-		if out == nil {
-			continue
-		}
-		for _, ins := range out.Insights {
-			if ins.PluginID == "" {
-				ins.PluginID = an.PluginID
-			}
-			if ins.Plugin == "" {
-				ins.Plugin = an.Name
-			}
-			agg.Insights = append(agg.Insights, ins)
-		}
-		for _, kpi := range out.KPIs {
-			if kpi.PluginID == "" {
-				kpi.PluginID = an.PluginID
-			}
-			agg.KPIs = append(agg.KPIs, kpi)
-		}
-		agg.Notes = append(agg.Notes, out.Notes...)
-	}
-	return agg
+	out, _ := k.AnalyzeSessionReport(ctx, in)
+	return out
 }
 
 // RunExporter invokes any active exporter extension by ID (built-in or external).
@@ -898,6 +1022,15 @@ func (k *Kernel) Snapshot(version string) KernelSnapshot {
 		Theme:           k.Theme(),
 		ExtensionCounts: extCounts,
 	}
+	if k.host.LifecycleHost != nil {
+		snap.LifecycleHost = k.host.LifecycleHost.Snapshot()
+	}
+	if k.host.AnalyzerHost != nil {
+		snap.AnalyzerHost = k.host.AnalyzerHost.Snapshot()
+	}
+	if k.host.PluginRuntime != nil {
+		snap.PluginRuntime = k.host.PluginRuntime.Snapshot()
+	}
 	snap.KernelExtSummary.SockMax = 16
 	snap.KernelExtSummary.QdiscsMax = 32
 	for _, ke := range k.CollectKernelExtensions() {
@@ -924,8 +1057,24 @@ func (k *Kernel) readPersistedConfig() persistedConfigFile {
 }
 
 func (k *Kernel) savePersistedConfig() error {
+	if k.host.LifecycleHost != nil {
+		k.persistMu.Lock()
+		defer k.persistMu.Unlock()
+	}
+	if err := k.checkConfigCompatibilityLocked("writer"); err != nil {
+		return err
+	}
 	if k.configPath == "" {
 		return nil
+	}
+	var stable map[string]map[string]any
+	if h := k.host.LifecycleHost; h != nil && h.opts.ConfigTransactions {
+		h.mu.Lock()
+		stable = map[string]map[string]any{}
+		for id, cfg := range h.configAnchors {
+			stable[id] = cloneCordisConfig(cfg)
+		}
+		h.mu.Unlock()
 	}
 	k.mu.RLock()
 	doc := persistedConfigFile{
@@ -935,6 +1084,9 @@ func (k *Kernel) savePersistedConfig() error {
 	for id, rec := range k.records {
 		en := rec.enabled
 		cfgClone, _ := DeepCloneValue(rec.config).(map[string]any)
+		if cfg, ok := stable[id]; ok {
+			cfgClone = cfg
+		}
 		doc.Plugins[id] = persistedPluginEntry{
 			Enabled: &en,
 			Config:  cfgClone,
@@ -957,6 +1109,9 @@ func (k *Kernel) savePersistedConfig() error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	if k.host.LifecycleHost != nil {
+		k.configDiskRevision++
+	}
 	return nil
 }
 
@@ -971,4 +1126,13 @@ func sanitizeID(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), ".-_")
+}
+
+// currentAnalyzerScope prevents a captured callback from acquiring new work or
+// publishing old results after disable/reload of the same plugin ID.
+func (c *PluginContext) currentAnalyzerScope() bool {
+	c.kernel.mu.RLock()
+	defer c.kernel.mu.RUnlock()
+	rec := c.kernel.records[c.pluginID]
+	return rec != nil && rec.enabled && rec.active && rec.scope == c
 }

@@ -1,9 +1,9 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -17,11 +17,37 @@ import (
 )
 
 func (s *Server) initKernel() {
-	s.kernel = kernel.New(kernel.HostServices{
+	host := kernel.HostServices{
 		AppDir:       s.opts.AppDir,
 		PluginsDir:   s.pluginsDir,
 		SessionsRoot: s.sessionsRoot,
-	})
+	}
+	if s.opts.CordisAnalyzerHost != "" {
+		host.AnalyzerHost = kernel.NewCordisAnalyzerHost(kernel.CordisAnalyzerOptions{NodePath: s.opts.CordisAnalyzerNode, HostPath: s.opts.CordisAnalyzerHost})
+	}
+	if s.opts.CordisPluginRuntime != "-" {
+		runtimeHost := strings.TrimSpace(s.opts.CordisPluginRuntime)
+		runtimeNode := strings.TrimSpace(s.opts.CordisPluginRuntimeNode)
+		if runtimeHost == "" {
+			if h, n, err := kernel.ResolveDefaultPluginRuntime("", runtimeNode); err == nil {
+				runtimeHost, runtimeNode = h, n
+				s.opts.CordisPluginRuntime = runtimeHost
+				if s.opts.CordisPluginRuntimeNode == "" {
+					s.opts.CordisPluginRuntimeNode = runtimeNode
+				}
+			}
+		}
+		if runtimeHost != "" {
+			if runtimeNode == "" {
+				runtimeNode = s.opts.CordisAnalyzerNode
+			}
+			host.PluginRuntime = kernel.NewCordisPluginRuntime(kernel.CordisPluginRuntimeOptions{NodePath: runtimeNode, HostPath: runtimeHost})
+		}
+	}
+	if s.opts.CordisPluginHost != "" {
+		host.LifecycleHost = kernel.NewCordisLifecycleHost(kernel.CordisLifecycleOptions{NodePath: s.opts.CordisPluginNode, HostPath: s.opts.CordisPluginHost, ConfigTransactions: s.opts.CordisConfigTransactions})
+	}
+	s.kernel = kernel.New(host)
 	plugins.RegisterAllBuiltins(s.kernel)
 	s.kernel.OnChange(func() {
 		s.applyKernelSideEffects()
@@ -63,44 +89,11 @@ func (s *Server) activeKernelPluginFiles() []string {
 	return paths
 }
 
-// enrichOverview runs all active analyzer plugins (built-in + external stdio hooks)
-// on the loaded session and attaches `plugin_insights`, `plugin_kpis`, and `plugin_notes`
-// onto the returned overview JSON without mutating the cached base reconstruction.
+// enrichOverview runs all active analyzer plugins (built-in + in-process Cordis modules)
+// on the loaded session (backed by in-memory base cache and session-disk persistence)
+// and attaches `plugin_insights`, `plugin_kpis`, and `plugin_notes` onto the overview JSON.
 func (s *Server) enrichOverview(ctx context.Context, id, dir string, ls *loadedSession) json.RawMessage {
-	if ls == nil {
-		return json.RawMessage("null")
-	}
-	if s.kernel == nil {
-		return ls.overview
-	}
-	out := s.kernel.AnalyzeSession(ctx, &kernel.AnalyzeInput{
-		SessionID:  id,
-		SessionDir: dir,
-		Session:    ls.sess,
-		Overview:   ls.ovObj,
-	})
-	trimmed := bytes.TrimSpace(ls.overview)
-	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
-		return ls.overview
-	}
-	extra, err := json.Marshal(struct {
-		Insights []kernel.Insight  `json:"plugin_insights"`
-		KPIs     []kernel.ExtraKPI `json:"plugin_kpis"`
-		Notes    []string          `json:"plugin_notes,omitempty"`
-	}{
-		Insights: out.Insights,
-		KPIs:     out.KPIs,
-		Notes:    out.Notes,
-	})
-	if err != nil || len(extra) < 2 {
-		return ls.overview
-	}
-	var buf bytes.Buffer
-	buf.Grow(len(trimmed) + len(extra) + 2)
-	buf.Write(trimmed[:len(trimmed)-1])
-	buf.WriteByte(',')
-	buf.Write(extra[1:])
-	return json.RawMessage(buf.Bytes())
+	return s.enrichOverviewWithOptions(ctx, id, dir, ls, false)
 }
 
 // ---- Microkernel HTTP API Handlers ----
@@ -158,7 +151,7 @@ func (s *Server) handleKernelPluginConfig(w http.ResponseWriter, r *http.Request
 	if rawCfg == nil {
 		rawCfg = map[string]any{}
 	}
-	norm, err := s.kernel.SetConfig(id, rawCfg)
+	norm, err := s.kernel.SetConfigContext(r.Context(), id, rawCfg)
 	snap := s.kernel.Snapshot(s.opts.Version)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -188,10 +181,10 @@ func (s *Server) handleKernelPluginReset(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "missing plugin id")
 		return
 	}
-	norm, err := s.kernel.ResetConfig(id)
+	norm, err := s.kernel.ResetConfigContext(r.Context(), id)
 	snap := s.kernel.Snapshot(s.opts.Version)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "config": norm, "state": snap})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -259,7 +252,11 @@ func (s *Server) handleKernelPluginInstall(w http.ResponseWriter, r *http.Reques
 	meta, err := s.kernel.InstallExternal(rawPath, []byte(content), fileName)
 	snap := s.kernel.Snapshot(s.opts.Version)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
+		status := http.StatusBadRequest
+		if errors.Is(err, kernel.ErrAnalyzerBundleBusy) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{
 			"ok":    false,
 			"error": err.Error(),
 			"state": snap,
@@ -285,7 +282,11 @@ func (s *Server) handleKernelPluginUninstall(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := s.kernel.UninstallExternal(id); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, kernel.ErrAnalyzerBundleBusy) {
+			status = http.StatusConflict
+		}
+		writeErr(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

@@ -34,6 +34,16 @@ type Options struct {
 	PluginsDir string // %LOCALAPPDATA%\PktPathStudio\plugins
 	Logger     *log.Logger
 	Version    string
+	// F01 development candidate; empty keeps that legacy host off.
+	CordisAnalyzerHost       string
+	CordisAnalyzerNode       string
+	CordisPluginHost         string // experimental shared F02 metadata scheduler
+	CordisConfigTransactions bool   // explicit F03.0 candidate, Go default unaffected
+	CordisPluginNode         string
+	// New-preview default: in-process JS/TS plugin runtime (plugin-runtime.mjs).
+	// Product entry points fill these from ResolveDefaultPluginRuntime when flags are empty.
+	CordisPluginRuntime     string
+	CordisPluginRuntimeNode string
 }
 
 // Server is the Studio HTTP backend.
@@ -162,6 +172,11 @@ func (s *Server) Shutdown(ctx context.Context) {
 	s.StopActiveCapture(ctx)
 	if s.kernel != nil {
 		s.kernel.Shutdown()
+		if host := s.kernel.Host().AnalyzerHost; host != nil {
+			if err := host.Close(ctx); err != nil {
+				s.log.Printf("Cordis analyzer drain: %v", err)
+			}
+		}
 	}
 	if s.http != nil {
 		sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -270,17 +285,17 @@ func (s *Server) guard(next http.Handler) http.Handler {
 }
 
 var contentTypes = map[string]string{
-	".html": "text/html; charset=utf-8",
-	".htm":  "text/html; charset=utf-8",
-	".js":   "text/javascript; charset=utf-8",
-	".mjs":  "text/javascript; charset=utf-8",
-	".css":  "text/css; charset=utf-8",
-	".json": "application/json; charset=utf-8",
-	".svg":  "image/svg+xml",
-	".png":  "image/png",
-	".ico":  "image/x-icon",
+	".html":  "text/html; charset=utf-8",
+	".htm":   "text/html; charset=utf-8",
+	".js":    "text/javascript; charset=utf-8",
+	".mjs":   "text/javascript; charset=utf-8",
+	".css":   "text/css; charset=utf-8",
+	".json":  "application/json; charset=utf-8",
+	".svg":   "image/svg+xml",
+	".png":   "image/png",
+	".ico":   "image/x-icon",
 	".woff2": "font/woff2",
-	".txt":  "text/plain; charset=utf-8",
+	".txt":   "text/plain; charset=utf-8",
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
