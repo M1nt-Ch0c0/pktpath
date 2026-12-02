@@ -2,7 +2,9 @@
 // leaves this thread; only list pages, progress, sample/tcp/tls views,
 // already-computed insights, export path/summary, and pcapng buffers are posted back.
 
-import { parentPort } from 'node:worker_threads'
+import path from 'node:path'
+import { isMainThread, parentPort } from 'node:worker_threads'
+import { fileURLToPath } from 'node:url'
 import { loadSession } from './wire/wire.ts'
 import { reconstruct, buildOverview, buildSampleDetail } from './reconstruct/index.ts'
 import type { ReconstructTimings, Session } from './reconstruct/index.ts'
@@ -20,8 +22,19 @@ import { runAnalyzersLocal } from './run-analyzers-local.ts'
 import { runExportLocal } from './run-export-local.ts'
 import type { ExporterInput, WorkerAnalyzerSpec, WorkerExporterSpec } from './types.ts'
 
+function isDirectMainEntrypoint(): boolean {
+  const argv1 = process.argv[1]
+  if (!argv1) return false
+  return path.resolve(argv1) === path.resolve(fileURLToPath(import.meta.url))
+}
+
+// Real worker threads must have a parent port. Starting this file directly
+// on the main thread is also rejected. A plain import (for example
+// `npm run check`) must not throw and must not bind message handlers.
 if (!parentPort) {
-  throw new Error('open-session-worker must run as a worker thread')
+  if (!isMainThread || isDirectMainEntrypoint()) {
+    throw new Error('open-session-worker must run as a worker thread')
+  }
 }
 
 let session: Session | undefined
@@ -168,7 +181,7 @@ async function runStart(sessionDir: string): Promise<void> {
   })
 }
 
-parentPort.on('message', (msg: Record<string, unknown>) => {
+parentPort?.on('message', (msg: Record<string, unknown>) => {
   const type = typeof msg['type'] === 'string' ? msg['type'] : ''
   const id = msg['id']
   const reply = (payload: Record<string, unknown>, transfer?: ArrayBuffer[]): void => {
