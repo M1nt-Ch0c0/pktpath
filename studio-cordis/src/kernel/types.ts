@@ -122,6 +122,14 @@ export interface SessionProvider {
   getOverview(sessionId: string, opts?: { forceReanalyze?: boolean }): Promise<Record<string, unknown>>;
   getSample(sessionId: string, sampleId: string): Promise<Record<string, unknown>>;
   getSessionForExport(sessionId: string): Promise<SessionExportData>;
+  getSessionDir?(sessionId: string): string;
+  runSessionExport?(req: {
+    session_id: string;
+    exporter: WorkerExporterSpec;
+    out_path: string;
+    params: Record<string, unknown>;
+    timeout_ms?: number;
+  }): Promise<ExporterOutput>;
   invalidateAnalysisCache(sessionId?: string): void;
 }
 
@@ -166,6 +174,23 @@ export interface AnalyzerRegistration {
   name: string;
   description?: string;
   run: (input: AnalyzerInput) => Promise<AnalyzerOutput> | AnalyzerOutput;
+}
+
+export interface WorkerAnalyzerSpec {
+  plugin_id: string;
+  analyzer_id: string;
+  name: string;
+  config: Record<string, unknown>;
+  module_path?: string;
+}
+
+export interface WorkerExporterSpec {
+  plugin_id: string;
+  exporter_id: string;
+  name: string;
+  config: Record<string, unknown>;
+  module_path?: string;
+  exports_dir: string;
 }
 
 export interface ExporterInput {

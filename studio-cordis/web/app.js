@@ -1385,22 +1385,57 @@
     $('#btnHistory').setAttribute('aria-expanded', String(show));
     if (show) loadSessions();
   }
+  function renderOpenProgress(msg) {
+    $('#emptyState').hidden = true;
+    $('#sessionView').hidden = false;
+    const text = msg || '正在打开，还需要一会儿';
+    $('#kpis').innerHTML = '<div class="kpi" style="grid-column:1/-1"><div class="drawer-loading"><span class="spinner"></span> ' + esc(text) + '</div></div>';
+    const body = $('#sampleBody');
+    if (body) body.innerHTML = '<tr class="empty-row"><td colspan="11">' + esc(text) + '</td></tr>';
+    const more = $('#tableMore');
+    if (more) more.hidden = true;
+  }
+
+  async function fillRemainingSamplePages(id, overview) {
+    const total = Number(overview && overview.samples_total);
+    if (!Number.isFinite(total) || total <= S.samples.length) return;
+    const pageSize = Number(overview.samples_limit) || 300;
+    let offset = S.samples.length;
+    while (offset < total && S.sessionId === id) {
+      const page = await api('/api/session/overview?' + qs({ id, wait: 'true', offset, limit: pageSize }), { timeout: 60000 });
+      const extra = arr(page.samples).map(normSample);
+      if (!extra.length) break;
+      S.samples = S.samples.concat(extra);
+      offset = S.samples.length;
+      if (S.sessionId === id) {
+        const soj = S.samples.map((s) => s.max_sojourn_us).filter((v) => isNum(v) && v > 0).sort((a, b) => a - b);
+        S.maxSoj = soj.length ? soj[soj.length - 1] : 0;
+        S.slowThr = soj.length ? percentile(soj, 0.9) : 0;
+        renderSession();
+      }
+    }
+  }
+
   async function openFolder() {
     const b = $('#btnOpenFolder');
     b.disabled = true;
     try {
       const r = await dialogCall('/api/dialog/pick-folder', {}, '请输入要打开的会话目录路径');
       if (!r || r.cancelled || !r.path) return;
-      const o = await api('/api/sessions/open', { body: { path: r.path }, timeout: 180000 });
+      renderOpenProgress('正在打开，还需要一会儿');
+      const o = await api('/api/sessions/open', { body: { path: r.path }, timeout: 30000 });
       const sess = o.session && typeof o.session === 'object' ? o.session : o;
       const sid = sess.id || sess.session_id || o.session_id;
       if (!sid) throw new Error('该目录不是有效的 pktpath 会话（需包含 manifest.json 与 block_*.pktb）');
       S.sessionPaths[sid] = sess.path || sess.session_dir || sess.session_path || o.session_path || o.path || r.path;
+      if (o.status === 'opening' || (o.message && !o.overview)) {
+        renderOpenProgress(o.message || '正在打开，还需要一会儿');
+      }
+      await showSession(sid);
       toast('已打开会话：' + baseName(r.path), 'ok');
-      showSession(sid, (sess.overview || o.overview) && typeof (sess.overview || o.overview) === 'object' ? (sess.overview || o.overview) : null);
       loadSessions();
     } catch (e) {
-      if (!/cancel/i.test(e.message)) toast('打开会话失败：' + e.message, 'bad');
+      if (!/cancel/i.test(e.message)) toast((/没打开成/.test(e.message) ? '' : '打开没成功：') + e.message, 'bad');
     } finally {
       b.disabled = false;
     }
@@ -1409,23 +1444,7 @@
   /* =====================================================================
    * 8. Session overview -> KPIs, charts, table
    * ===================================================================== */
-  async function showSession(id, overview) {
-    if (!id) return;
-    closeDrawer();
-    let ov = overview;
-    if (!ov) {
-      $('#emptyState').hidden = true;
-      $('#sessionView').hidden = false;
-      $('#kpis').innerHTML = '<div class="kpi" style="grid-column:1/-1"><div class="drawer-loading"><span class="spinner"></span> 正在加载会话…</div></div>';
-      try {
-        ov = await api('/api/session/overview?' + qs({ id }), { timeout: 180000 });
-      } catch (e) {
-        toast('加载会话失败：' + e.message, 'bad');
-        if (!S.overview) { $('#sessionView').hidden = true; $('#emptyState').hidden = false; }
-        else renderSession();
-        return;
-      }
-    }
+  function applyOpenedSession(id, ov) {
     S.sessionId = id;
     S.overview = obj(ov);
     if (S.overview.session_dir) S.sessionPaths[id] = String(S.overview.session_dir);
@@ -1440,6 +1459,73 @@
     prepareSession();
     renderSession();
     renderHistory();
+    if (S.overview.insights_status === 'pending') {
+      // plugin-center shows 「说明还在整理」; keep polling insights only.
+      pollInsights(id);
+    }
+    void fillRemainingSamplePages(id, S.overview).catch(() => undefined);
+  }
+
+  async function pollInsights(id) {
+    const started = Date.now();
+    while (S.sessionId === id) {
+      await new Promise((r) => setTimeout(r, 400));
+      if (S.sessionId !== id) return;
+      try {
+        const ov = await api('/api/session/overview?' + qs({ id, wait: 'false', offset: 0, limit: 300 }), { timeout: 15000 });
+        if (S.sessionId !== id) return;
+        if (ov.status === 'ready' && ov.insights_status === 'ready') {
+          S.overview = Object.assign(obj(S.overview), obj(ov), { samples: S.overview.samples });
+          if (window.PktPathStudio && window.PktPathStudio._onSessionRendered) {
+            window.PktPathStudio._onSessionRendered(S.overview, S.sessionId);
+          }
+          return;
+        }
+      } catch (_) {
+        if (Date.now() - started > 180000) return;
+      }
+    }
+  }
+
+  async function showSession(id, overview) {
+    if (!id) return;
+    closeDrawer();
+    const given = overview && typeof overview === 'object' ? overview : null;
+    const givenReady = given && given.status !== 'opening' && given.status !== 'failed' && Array.isArray(given.samples);
+    if (givenReady) {
+      applyOpenedSession(id, given);
+      return;
+    }
+    $('#emptyState').hidden = true;
+    $('#sessionView').hidden = false;
+    const started = Date.now();
+    renderOpenProgress((given && given.message) || '正在打开，还需要一会儿');
+    for (;;) {
+      let ov;
+      try {
+        ov = await api('/api/session/overview?' + qs({ id, wait: 'false', offset: 0, limit: 300 }), { timeout: 15000 });
+      } catch (e) {
+        toast('打开没成功：' + e.message, 'bad');
+        if (!S.overview) { $('#sessionView').hidden = true; $('#emptyState').hidden = false; }
+        else renderSession();
+        return;
+      }
+      if (ov.status === 'failed') {
+        toast(ov.message || '没打开成', 'bad');
+        if (!S.overview) { $('#sessionView').hidden = true; $('#emptyState').hidden = false; }
+        else renderSession();
+        return;
+      }
+      if (ov.status === 'opening') {
+        const elapsed = Date.now() - started;
+        const msg = ov.message || (elapsed >= 180000 ? '正在打开，这个会话比较大，还需要一会儿' : '正在打开，还需要一会儿');
+        renderOpenProgress(msg);
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      applyOpenedSession(id, ov);
+      return;
+    }
   }
   function normSample(s) {
     s = obj(s);
@@ -2986,9 +3072,16 @@
           sessions.unshift({ id, name: 'vns_reorder_run', path: sessDir, session_dir: sessDir, created_at: new Date().toISOString(), scope: 'tc-egress', dev: 'wlan0', sample_count: 64 });
           overviews[id].session_dir = sessDir;
           overviews[id].session_path = sessDir;
-          return { ok: true, session: { id, path: sessDir, session_dir: sessDir, overview: overviews[id] } };
+          return { ok: true, id, session_id: id, path: sessDir, session_path: sessDir, status: 'opening', insights_status: 'pending', message: '正在打开，还需要一会儿' };
         }
-        case '/api/session/overview': return overviews[q.get('id')] || (overviews[q.get('id')] = makeOverview());
+        case '/api/session/open-progress': {
+          const id = q.get('id');
+          return { ok: true, session_id: id, status: 'ready', insights_status: 'ready', message: '' };
+        }
+        case '/api/session/overview': {
+          const ov = overviews[q.get('id')] || (overviews[q.get('id')] = makeOverview());
+          return { ok: true, ...ov, status: 'ready', insights_status: 'ready' };
+        }
         case '/api/session/sample': return makeSample(overviews[q.get('id')] || makeOverview(), q.get('sample_id'));
         case '/api/kernel/export': return { ok: true, out_path: (opts.body && opts.body.out_path) || 'C:\\Users\\demo\\exports\\report.csv', summary: '已保存导出' };
         case '/api/kernel/plugins/toggle':

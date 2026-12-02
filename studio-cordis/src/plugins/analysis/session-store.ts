@@ -9,26 +9,23 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildOverview, buildSampleDetail, reconstruct } from './reconstruct/index.ts'
-import type { Session, SessionOverview } from './reconstruct/index.ts'
-import { buildSessionHealth } from './manifest-health.ts'
-import {
-  buildFlowTcpSeries,
-  correlateTlsEvents,
-  summarizeTlsSidecar,
-  type FlowTcpSeriesResult,
-  type TlsCorrelationResult,
-} from './tcp-flow-series.ts'
+import type { FlowTcpSeriesResult, TlsCorrelationResult } from './tcp-flow-series.ts'
+import { OpenSessionRuntime } from './open-session-runtime.ts'
+import { DEFAULT_SAMPLE_PAGE_SIZE, MAX_SAMPLE_PAGE_SIZE } from './open-session-protocol.ts'
+import { parseSampleIdStrict, sessionSourceFingerprint } from './session-source.ts'
+export { parseSampleIdStrict, sessionSourceFingerprint, isSessionSourceFile } from './session-source.ts'
 import type {
   AnalysisHostLike,
   AnalyzerOutput,
+  ExporterOutput,
   HostPaths,
   OpenedSessionMeta,
   SessionExportData,
   SessionProvider,
   SessionSummary,
+  WorkerExporterSpec,
 } from './types.ts'
-import { isRegularFile, loadSession } from './wire/wire.ts'
+import { isRegularFile } from './wire/wire.ts'
 
 export const ANALYSIS_CACHE_FILE_NAME = '.pktpath_analysis_cache.json'
 export const ANALYSIS_CACHE_SCHEMA_VER = 1
@@ -54,21 +51,11 @@ interface PersistedOpenedSessions {
   dirs: string[]
 }
 
-interface BaseCacheEntry {
-  sessionFP: string
-  session: Session
-  overview: SessionOverview
-}
-
 interface AnalysisCacheEntry {
   sessionFP: string
   analyzerFP: string
   storage: AnalysisStorageKind
   out: AnalyzerOutput
-}
-
-function isSessionSourceFile(name: string): boolean {
-  return name === 'manifest.json' || name === 'dict.json' || name.endsWith('.pktb')
 }
 
 export function isValidSessionDir(dir: string): boolean {
@@ -82,24 +69,6 @@ export function isValidSessionDir(dir: string): boolean {
   } catch {
     return false
   }
-}
-
-export function sessionSourceFingerprint(dir: string): string {
-  const entries = fs.readdirSync(dir, { withFileTypes: true })
-  const names = entries
-    .filter((e) => !e.isDirectory() && isSessionSourceFile(e.name))
-    .map((e) => e.name)
-    .sort()
-  const h = crypto.createHash('sha256')
-  for (const name of names) {
-    try {
-      const st = fs.statSync(path.join(dir, name))
-      h.update(`${name}|${st.size}|${st.mtimeMs}\n`)
-    } catch {
-      // ignore vanishing file
-    }
-  }
-  return h.digest('hex')
 }
 
 export function writeFileAtomic(target: string, data: string | Buffer): void {
@@ -143,30 +112,31 @@ function canonicalStringify(value: unknown): string {
   )
 }
 
-export function parseSampleIdStrict(raw: string): bigint {
-  const trimmed = raw.trim()
-  if (!/^\d+$/.test(trimmed)) {
-    throw new Error(`invalid sample_id: expected unsigned decimal integer, got ${JSON.stringify(raw)}`)
-  }
-  const val = BigInt(trimmed)
-  if (val > 0xffffffffffffffffn) {
-    throw new Error(`sample_id exceeds uint64 range: ${trimmed}`)
-  }
-  return val
-}
-
 function hasIsolatedAnalyzerError(out: AnalyzerOutput): boolean {
   return out.notes.some(
     (n) => n.includes('分析失败（已隔离）') || n.includes('timed out') || n.includes('isolated error'),
   )
 }
 
+
+function clampSamplePageLimit(limit: number | undefined): number {
+  const raw = limit === undefined ? DEFAULT_SAMPLE_PAGE_SIZE : Math.trunc(limit)
+  if (!Number.isFinite(raw) || raw < 1) return DEFAULT_SAMPLE_PAGE_SIZE
+  return Math.min(raw, MAX_SAMPLE_PAGE_SIZE)
+}
+
 export class SessionStore implements SessionProvider {
   private readonly paths: HostPaths
   private host?: AnalysisHostLike
   private readonly openedDirs = new Map<string, string>() // id -> absPath
-  private readonly baseCache = new Map<string, BaseCacheEntry>() // absPath -> base
+  private readonly runtimes = new Map<string, OpenSessionRuntime>() // absPath -> worker
   private readonly analysisCache = new Map<string, AnalysisCacheEntry>() // absPath -> analysis
+  private readonly analyzerInflight = new Map<string, Promise<void>>()
+  private readonly analysisMeta = new Map<string, {
+    state: 'memory_hit' | 'disk_hit' | 'computed'
+    storage: AnalysisStorageKind | 'memory_only'
+    out: AnalyzerOutput
+  }>()
 
   constructor(paths: HostPaths, host?: AnalysisHostLike) {
     this.paths = paths
@@ -305,9 +275,9 @@ export class SessionStore implements SessionProvider {
         // ignore invalid manifest preview
       }
     }
-    const cached = this.baseCache.get(dir)
-    if (cached) {
-      summary.sample_count = cached.overview.samples.length
+    const rt = this.runtimes.get(dir)
+    if (rt && typeof rt.sampleCount === 'number') {
+      summary.sample_count = rt.sampleCount
     }
     return summary
   }
@@ -398,27 +368,65 @@ export class SessionStore implements SessionProvider {
       throw new Error(`not a PktPath session folder (manifest.json or .pktb missing): ${abs}`)
     }
     const id = this.registerSessionDir(abs)
-    const overview = await this.getOverview(id)
+    const rt = this.ensureRuntime(abs)
+    const progress = rt.progress()
+    this.kickAnalyzers(id, abs, rt)
     return {
       id,
       session_id: id,
       name: path.basename(abs),
       path: abs,
       session_path: abs,
-      overview,
+      status: progress.status,
+      message: progress.message,
+      insights_status: progress.insights_status,
+      elapsed_ms: progress.elapsed_ms,
     }
   }
 
-  private loadBase(dir: string): BaseCacheEntry {
+  private ensureRuntime(dir: string): OpenSessionRuntime {
     const fp = sessionSourceFingerprint(dir)
-    const cached = this.baseCache.get(dir)
-    if (cached && cached.sessionFP === fp) return cached
-    const loaded = loadSession(dir)
-    const session = reconstruct(loaded)
-    const overview = buildOverview(session)
-    const entry: BaseCacheEntry = { sessionFP: fp, session, overview }
-    this.baseCache.set(dir, entry)
-    return entry
+    const existing = this.runtimes.get(dir)
+    if (existing) {
+      if (existing.sessionFP && existing.sessionFP !== fp) {
+        existing.terminate()
+        this.runtimes.delete(dir)
+        this.analysisCache.delete(dir)
+      } else {
+        return existing
+      }
+    }
+    const rt = new OpenSessionRuntime(dir)
+    this.runtimes.set(dir, rt)
+    rt.start()
+    return rt
+  }
+
+  private kickAnalyzers(sessionId: string, dir: string, rt: OpenSessionRuntime): void {
+    void this.waitAndAnalyze(sessionId, dir, rt, false).catch(() => undefined)
+  }
+
+  private async waitAndAnalyze(
+    sessionId: string,
+    dir: string,
+    rt: OpenSessionRuntime,
+    force: boolean,
+  ): Promise<void> {
+    await rt.waitReady()
+    await this.ensureAnalyzers(sessionId, dir, rt, force)
+  }
+
+  async getOpenProgress(sessionId: string): Promise<Record<string, unknown>> {
+    const dir = this.resolveSessionDir(sessionId)
+    const rt = this.ensureRuntime(dir)
+    this.kickAnalyzers(sessionId, dir, rt)
+    const progress = rt.progress()
+    return {
+      ok: progress.status !== 'failed',
+      session_id: sessionId,
+      session_dir: dir,
+      ...progress,
+    }
   }
 
   private computeAnalyzerFingerprint(): string {
@@ -506,97 +514,155 @@ export class SessionStore implements SessionProvider {
     }
   }
 
-  async getOverview(sessionId: string, opts?: { forceReanalyze?: boolean }): Promise<Record<string, unknown>> {
+  async getOverview(sessionId: string, opts?: {
+    forceReanalyze?: boolean
+    wait?: boolean
+    offset?: number
+    limit?: number
+  }): Promise<Record<string, unknown>> {
     const dir = this.resolveSessionDir(sessionId)
-    const base = this.loadBase(dir)
-    const analyzerFP = this.computeAnalyzerFingerprint()
+    const rt = this.ensureRuntime(dir)
+    const wait = opts?.wait !== false
     const force = Boolean(opts?.forceReanalyze)
 
-    let analysisOut: AnalyzerOutput | undefined
-    let cacheState: 'memory_hit' | 'disk_hit' | 'computed' = 'computed'
-    let storage: AnalysisStorageKind = 'session_disk'
+    if (!wait && rt.progress().status === 'opening') {
+      this.kickAnalyzers(sessionId, dir, rt)
+      return {
+        ok: true,
+        session_id: sessionId,
+        session_dir: dir,
+        ...rt.progress(),
+      }
+    }
 
-    if (!force) {
-      const mem = this.analysisCache.get(dir)
-      if (mem && mem.sessionFP === base.sessionFP && mem.analyzerFP === analyzerFP) {
-        analysisOut = mem.out
-        storage = mem.storage
-        cacheState = 'memory_hit'
-      } else {
-        const disk = this.readPersistedAnalysisCache(dir, base.sessionFP, analyzerFP)
-        if (disk) {
-          analysisOut = disk.out
-          storage = disk.storage
-          cacheState = 'disk_hit'
-          this.analysisCache.set(dir, {
-            sessionFP: base.sessionFP,
-            analyzerFP,
-            storage,
-            out: analysisOut,
-          })
+    try {
+      await rt.waitReady()
+    } catch (err) {
+      const progress = rt.progress()
+      if (!wait) {
+        return {
+          ok: false,
+          session_id: sessionId,
+          session_dir: dir,
+          ...progress,
         }
       }
+      throw err
     }
 
-    const probeHealth = buildSessionHealth(base.session, base.overview)
-    const tlsSidecar = summarizeTlsSidecar(base.session, dir)
-
-    if (!analysisOut) {
-      const baseRecord: Record<string, unknown> = {
-        ...(base.overview as unknown as Record<string, unknown>),
-        probe_health: probeHealth,
-        external_bpf_plugins: probeHealth.external_bpf_plugins,
-        drop_reasons_summary: probeHealth.drop_reasons_summary,
-      ...(tlsSidecar ? { tls_sidecar: tlsSidecar } : {}),
-      }
-      analysisOut = this.host && typeof this.host.runAnalyzers === 'function'
-        ? await this.host.runAnalyzers(sessionId, dir, baseRecord)
-        : { insights: [], kpis: [], notes: [] }
-      if (!hasIsolatedAnalyzerError(analysisOut)) {
-        storage = this.persistAnalysisCache(dir, base.sessionFP, analyzerFP, analysisOut)
-        this.analysisCache.set(dir, {
-          sessionFP: base.sessionFP,
-          analyzerFP,
-          storage,
-          out: analysisOut,
-        })
-      } else {
-        storage = 'memory_only'
-      }
+    if (wait) {
+      await this.ensureAnalyzers(sessionId, dir, rt, force)
+    } else {
+      this.kickAnalyzers(sessionId, dir, rt)
     }
+
+    const pageLimit = clampSamplePageLimit(opts?.limit)
+    const offset = Math.max(0, Math.trunc(opts?.offset ?? 0))
+    const page = await rt.getPage(offset, pageLimit)
+
+    const insightsReady = rt.insightsStatus === 'ready'
+    const meta = this.analysisMeta.get(dir)
+    const analysisOut = insightsReady && meta ? meta.out : { insights: [], kpis: [], notes: [] }
+    const analyzerFP = this.computeAnalyzerFingerprint()
+    const input = rt.pluginInput ?? {}
+    const progress = rt.progress()
 
     return {
-      ...base.overview,
+      ...input,
+      samples: page.samples,
+      samples_total: page.total,
+      samples_offset: page.offset,
+      samples_limit: page.limit,
       session_id: sessionId,
       session_dir: dir,
-      probe_health: probeHealth,
-      external_bpf_plugins: probeHealth.external_bpf_plugins,
-      drop_reasons_summary: probeHealth.drop_reasons_summary,
-      ...(tlsSidecar ? { tls_sidecar: tlsSidecar } : {}),
       plugin_insights: analysisOut.insights,
       plugin_kpis: analysisOut.kpis,
       plugin_notes: analysisOut.notes,
       analysis_cache: {
-        state: cacheState,
-        storage,
-        session_fingerprint: base.sessionFP,
+        state: insightsReady && meta ? meta.state : 'computed',
+        storage: insightsReady && meta ? meta.storage : 'memory_only',
+        session_fingerprint: rt.sessionFP,
         analyzer_fingerprint: analyzerFP,
       },
+      status: 'ready' as const,
+      insights_status: progress.insights_status,
+      ...(insightsReady ? {} : { message: '说明还在整理' }),
     }
+  }
+
+  private async ensureAnalyzers(
+    sessionId: string,
+    dir: string,
+    rt: OpenSessionRuntime,
+    force: boolean,
+  ): Promise<void> {
+    const inflight = this.analyzerInflight.get(dir)
+    if (inflight && !force) {
+      await inflight
+      return
+    }
+    const run = this.runAnalyzersUnlocked(sessionId, dir, rt, force)
+    this.analyzerInflight.set(dir, run)
+    try {
+      await run
+    } finally {
+      if (this.analyzerInflight.get(dir) === run) this.analyzerInflight.delete(dir)
+    }
+  }
+
+  private async runAnalyzersUnlocked(
+    sessionId: string,
+    dir: string,
+    rt: OpenSessionRuntime,
+    force: boolean,
+  ): Promise<void> {
+    const sessionFP = rt.sessionFP
+    if (!sessionFP || !rt.pluginInput) return
+    const analyzerFP = this.computeAnalyzerFingerprint()
+    if (!force) {
+      const mem = this.analysisCache.get(dir)
+      if (mem && mem.sessionFP === sessionFP && mem.analyzerFP === analyzerFP) {
+        this.analysisMeta.set(dir, { state: 'memory_hit', storage: mem.storage, out: mem.out })
+        rt.insightsStatus = 'ready'
+        return
+      }
+      const disk = this.readPersistedAnalysisCache(dir, sessionFP, analyzerFP)
+      if (disk) {
+        this.analysisCache.set(dir, {
+          sessionFP,
+          analyzerFP,
+          storage: disk.storage,
+          out: disk.out,
+        })
+        this.analysisMeta.set(dir, { state: 'disk_hit', storage: disk.storage, out: disk.out })
+        rt.insightsStatus = 'ready'
+        return
+      }
+    }
+
+    const analyzers =
+      this.host && typeof this.host.listRunnableAnalyzers === 'function'
+        ? this.host.listRunnableAnalyzers()
+        : []
+    const analysisOut =
+      analyzers.length > 0
+        ? await rt.runAnalyzers({ sessionId, analyzers })
+        : { insights: [], kpis: [], notes: [] }
+    if (!hasIsolatedAnalyzerError(analysisOut)) {
+      const storage = this.persistAnalysisCache(dir, sessionFP, analyzerFP, analysisOut)
+      this.analysisCache.set(dir, { sessionFP, analyzerFP, storage, out: analysisOut })
+      this.analysisMeta.set(dir, { state: 'computed', storage, out: analysisOut })
+    } else {
+      this.analysisMeta.set(dir, { state: 'computed', storage: 'memory_only', out: analysisOut })
+    }
+    rt.insightsStatus = 'ready'
   }
 
   async getSample(sessionId: string, sampleId: string): Promise<Record<string, unknown>> {
     const dir = this.resolveSessionDir(sessionId)
-    const sid = parseSampleIdStrict(sampleId)
-    const base = this.loadBase(dir)
-    const detail = buildSampleDetail(base.session, sid)
-    const tcpSeries = buildFlowTcpSeries(base.session, { sample_id: sid })
-    const tlsCorr = correlateTlsEvents(base.session, dir, { sample_id: sid })
-    return {
-      ...(detail as unknown as Record<string, unknown>),
-      tcp_series: tcpSeries,
-      ...(tlsCorr.available ? { tls_correlation: tlsCorr } : {}),
-    }
+    parseSampleIdStrict(sampleId)
+    const rt = this.ensureRuntime(dir)
+    return rt.getSample(sampleId)
   }
 
   async getFlowTcpSeries(
@@ -604,8 +670,8 @@ export class SessionStore implements SessionProvider {
     opts?: { flow_key?: string; sample_id?: string },
   ): Promise<FlowTcpSeriesResult> {
     const dir = this.resolveSessionDir(sessionId)
-    const base = this.loadBase(dir)
-    return buildFlowTcpSeries(base.session, opts)
+    const rt = this.ensureRuntime(dir)
+    return rt.getTcp(opts) as Promise<FlowTcpSeriesResult>
   }
 
   async getTlsCorrelations(
@@ -613,32 +679,95 @@ export class SessionStore implements SessionProvider {
     opts?: { flow_key?: string; sample_id?: string; window_ms?: number },
   ): Promise<TlsCorrelationResult> {
     const dir = this.resolveSessionDir(sessionId)
-    const base = this.loadBase(dir)
-    return correlateTlsEvents(base.session, dir, opts)
+    const rt = this.ensureRuntime(dir)
+    return rt.getTls(opts) as Promise<TlsCorrelationResult>
+  }
+
+  getSessionDir(sessionId: string): string {
+    return this.resolveSessionDir(sessionId)
+  }
+
+  async runSessionExport(req: {
+    session_id: string
+    exporter: WorkerExporterSpec
+    out_path: string
+    params: Record<string, unknown>
+    timeout_ms?: number
+  }): Promise<ExporterOutput> {
+    const dir = this.resolveSessionDir(req.session_id)
+    const rt = this.ensureRuntime(dir)
+    await rt.waitReady()
+    await this.ensureAnalyzers(req.session_id, dir, rt, false)
+    const insightsReady = rt.insightsStatus === 'ready'
+    const meta = this.analysisMeta.get(dir)
+    const analysisOut = insightsReady && meta ? meta.out : { insights: [], kpis: [], notes: [] }
+    return rt.runExport({
+      sessionId: req.session_id,
+      exporter: req.exporter,
+      outPath: req.out_path,
+      params: req.params,
+      timeoutMs: req.timeout_ms,
+      pluginInsights: analysisOut.insights,
+      pluginKpis: analysisOut.kpis,
+      pluginNotes: analysisOut.notes,
+    })
   }
 
   async getSessionForExport(sessionId: string): Promise<SessionExportData> {
     const dir = this.resolveSessionDir(sessionId)
-    const base = this.loadBase(dir)
-    const overview = await this.getOverview(sessionId)
+    const rt = this.ensureRuntime(dir)
+    await rt.waitReady()
+    await this.ensureAnalyzers(sessionId, dir, rt, false)
+    const posted = await rt.getPostedExportMeta()
+    const insightsReady = rt.insightsStatus === 'ready'
+    const meta = this.analysisMeta.get(dir)
+    const analysisOut = insightsReady && meta ? meta.out : { insights: [], kpis: [], notes: [] }
+    const overview: Record<string, unknown> = {
+      ...posted,
+      session_id: sessionId,
+      session_dir: dir,
+      plugin_insights: analysisOut.insights,
+      plugin_kpis: analysisOut.kpis,
+      plugin_notes: analysisOut.notes,
+      status: 'ready',
+      insights_status: rt.progress().insights_status,
+    }
     return {
       session_id: sessionId,
       session_dir: dir,
       overview,
-      session: base.session,
     }
+  }
+
+  async getPcapngBuffer(
+    sessionId: string,
+    redact = false,
+    key = '',
+  ): Promise<{ buffer: Buffer; exportedPackets?: number }> {
+    const dir = this.resolveSessionDir(sessionId)
+    const rt = this.ensureRuntime(dir)
+    return rt.getPcapng(redact, key)
+  }
+
+  close(): void {
+    for (const rt of this.runtimes.values()) rt.terminate()
+    this.runtimes.clear()
+    this.analyzerInflight.clear()
   }
 
   invalidateAnalysisCache(sessionId?: string): void {
     if (!sessionId) {
       this.analysisCache.clear()
+      this.analysisMeta.clear()
       return
     }
     try {
       const dir = this.resolveSessionDir(sessionId)
       this.analysisCache.delete(dir)
+      this.analysisMeta.delete(dir)
     } catch {
       this.analysisCache.clear()
+      this.analysisMeta.clear()
     }
   }
 }

@@ -395,6 +395,7 @@ test('Appendix A.1: buildFlowTcpSeries builds time-sequence (normal/retransmit/d
 
 test('Appendix A.3: optional tls-events.jsonl reader is silent when absent and correlates by 5-tuple/pid/time-window when present', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pktpath-wave3-tls-'))
+  let store: SessionStore | undefined
   try {
     const baseTs = 1_732_700_000_000_000_000n
     const baseEvents: Uint8Array[] = [
@@ -434,7 +435,7 @@ test('Appendix A.3: optional tls-events.jsonl reader is silent when absent and c
     const noTlsDir = path.join(tmpRoot, 's-no-tls')
     writeSessionFiles(noTlsDir, { session_id: 's-no-tls' }, baseEvents)
 
-    const store = new SessionStore(makeHostPaths(tmpRoot))
+    store = new SessionStore(makeHostPaths(tmpRoot))
     const ovNoTls = await store.getOverview('s-no-tls')
     assert.equal('tls_sidecar' in ovNoTls, false)
     const sampleNoTls = await store.getSample('s-no-tls', '301')
@@ -532,6 +533,7 @@ test('Appendix A.3: optional tls-events.jsonl reader is silent when absent and c
     assert.equal(sampleTls.available, true)
     assert.equal(sampleTls.events.length, 3)
   } finally {
+    store?.close()
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 })

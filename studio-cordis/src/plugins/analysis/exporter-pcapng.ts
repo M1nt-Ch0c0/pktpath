@@ -7,6 +7,31 @@ import { exportPcapng } from './export/pcapng.ts'
 import { validateExportOutPath } from './exporter-csv-report.ts'
 import type { BuiltinPlugin, ExporterInput, ExporterOutput, ExporterRegistration, PluginContext } from './types.ts'
 
+export async function runPcapngExport(
+  input: ExporterInput,
+  defaults: { redact_by_default: boolean; default_key: string; exportsDir: string },
+): Promise<ExporterOutput> {
+  const redact = typeof input.params?.['redact'] === 'boolean' ? (input.params['redact'] as boolean) : defaults.redact_by_default
+  const key =
+    typeof input.params?.['key'] === 'string' && (input.params['key'] as string).trim() !== ''
+      ? (input.params['key'] as string).trim()
+      : defaults.default_key
+  const safeSessionId = input.session_id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'session'
+  let rawOutPath = typeof input.out_path === 'string' ? input.out_path.trim() : ''
+  if (!rawOutPath) {
+    fs.mkdirSync(defaults.exportsDir, { recursive: true })
+    rawOutPath = path.join(defaults.exportsDir, `${safeSessionId}.pcapng`)
+  }
+  const outPath = validateExportOutPath(rawOutPath, input.session_dir)
+  const n = exportPcapng(input.session_dir, outPath, redact, key)
+  return {
+    ok: true,
+    out_path: outPath,
+    summary: `已导出 ${n} 个包 (.pcapng)`,
+    details: { exported_packets: n, redact },
+  }
+}
+
 export const pcapngExporterPlugin: BuiltinPlugin = {
   meta: {
     id: 'builtin.exporter.pcapng',
@@ -54,25 +79,11 @@ export const pcapngExporterPlugin: BuiltinPlugin = {
       description: '导出 Wireshark .pcapng',
       default_ext: '.pcapng',
       async run(input: ExporterInput): Promise<ExporterOutput> {
-        const redact = typeof input.params?.['redact'] === 'boolean' ? (input.params['redact'] as boolean) : defRedact
-        const key =
-          typeof input.params?.['key'] === 'string' && (input.params['key'] as string).trim() !== ''
-            ? (input.params['key'] as string).trim()
-            : defKey
-        const safeSessionId = input.session_id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'session'
-        let rawOutPath = typeof input.out_path === 'string' ? input.out_path.trim() : ''
-        if (!rawOutPath) {
-          fs.mkdirSync(ctx.host.paths.exportsDir, { recursive: true })
-          rawOutPath = path.join(ctx.host.paths.exportsDir, `${safeSessionId}.pcapng`)
-        }
-        const outPath = validateExportOutPath(rawOutPath, input.session_dir)
-        const n = exportPcapng(input.session_dir, outPath, redact, key)
-        return {
-          ok: true,
-          out_path: outPath,
-          summary: `已导出 ${n} 个包 (.pcapng)`,
-          details: { exported_packets: n, redact },
-        }
+        return runPcapngExport(input, {
+          redact_by_default: defRedact,
+          default_key: defKey,
+          exportsDir: ctx.host.paths.exportsDir,
+        })
       },
     }
     ctx.registerExtension('exporter', reg)

@@ -387,7 +387,7 @@ export class CaptureController {
           const opened = await provider.openSession(localDir);
           if (opened?.id) {
             this.sessionId = opened.id;
-            const ov = await provider.getOverview(opened.id);
+            const ov = await provider.getOverview(opened.id, { wait: true, offset: 0, limit: 300 });
             if (ov && typeof ov === 'object') {
               this.overview = ov;
             }

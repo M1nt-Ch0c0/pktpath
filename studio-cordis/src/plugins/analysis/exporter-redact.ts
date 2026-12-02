@@ -7,6 +7,34 @@ import { redactSession } from './export/redact.ts'
 import { isPathInsideDir } from './exporter-csv-report.ts'
 import type { BuiltinPlugin, ExporterInput, ExporterOutput, ExporterRegistration, PluginContext } from './types.ts'
 
+export async function runRedactExport(
+  input: ExporterInput,
+  defaults: { default_key: string; exportsDir: string },
+): Promise<ExporterOutput> {
+  const key =
+    typeof input.params?.['key'] === 'string' && (input.params['key'] as string).trim() !== ''
+      ? (input.params['key'] as string).trim()
+      : defaults.default_key
+  const safeSessionId = input.session_id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'session'
+  let rawOutDir = typeof input.out_path === 'string' ? input.out_path.trim() : ''
+  if (!rawOutDir) {
+    fs.mkdirSync(defaults.exportsDir, { recursive: true })
+    rawOutDir = path.join(defaults.exportsDir, `${safeSessionId}_redacted`)
+  }
+  const outDir = path.resolve(rawOutDir)
+  if (input.session_dir && isPathInsideDir(outDir, input.session_dir)) {
+    throw new Error(`refusing to write redacted session inside session_dir: ${outDir}`)
+  }
+  redactSession(input.session_dir, outDir, key)
+  return {
+    ok: true,
+    out_path: outDir,
+    is_directory: true,
+    summary: '已生成脱敏会话目录',
+    details: { is_directory: true },
+  }
+}
+
 export const redactExporterPlugin: BuiltinPlugin = {
   meta: {
     id: 'builtin.exporter.redact',
@@ -47,28 +75,7 @@ export const redactExporterPlugin: BuiltinPlugin = {
       name: '隐私脱敏',
       description: '生成脱敏会话目录',
       async run(input: ExporterInput): Promise<ExporterOutput> {
-        const key =
-          typeof input.params?.['key'] === 'string' && (input.params['key'] as string).trim() !== ''
-            ? (input.params['key'] as string).trim()
-            : defKey
-        const safeSessionId = input.session_id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'session'
-        let rawOutDir = typeof input.out_path === 'string' ? input.out_path.trim() : ''
-        if (!rawOutDir) {
-          fs.mkdirSync(ctx.host.paths.exportsDir, { recursive: true })
-          rawOutDir = path.join(ctx.host.paths.exportsDir, `${safeSessionId}_redacted`)
-        }
-        const outDir = path.resolve(rawOutDir)
-        if (input.session_dir && isPathInsideDir(outDir, input.session_dir)) {
-          throw new Error(`refusing to write redacted session inside session_dir: ${outDir}`)
-        }
-        redactSession(input.session_dir, outDir, key)
-        return {
-          ok: true,
-          out_path: outDir,
-          is_directory: true,
-          summary: '已生成脱敏会话目录',
-          details: { is_directory: true },
-        }
+        return runRedactExport(input, { default_key: defKey, exportsDir: ctx.host.paths.exportsDir })
       },
     }
     ctx.registerExtension('exporter', reg)

@@ -272,7 +272,10 @@ test('Go vs Cordis parity: P1-6, P1-7, P1-8, P1-9, P2-7, P2-8', async () => {
     assert.equal(openByFile.data['session_id'], openByFile.data['id'])
     assert.equal(openByFile.data['session_path'], extManifestDir)
     assert.equal(openByFile.data['path'], extManifestDir)
-    assert.ok(openByFile.data['overview'])
+    assert.ok(!('overview' in openByFile.data) || openByFile.data['overview'] === undefined)
+    const openedOverview = await fetchJson(`${app.url}/api/session/overview?id=${encodeURIComponent(String(openByFile.data['id']))}`)
+    assert.equal(openedOverview.status, 200, JSON.stringify(openedOverview.data))
+    assert.ok(Array.isArray(openedOverview.data['samples']))
 
     // Also supports .pktb-only folder via file path
     const openPktbOnly = await fetchJson(`${app.url}/api/sessions/open`, {

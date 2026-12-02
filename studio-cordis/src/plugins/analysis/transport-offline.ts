@@ -47,6 +47,7 @@ export function createOfflineTransportPlugin(store?: SessionStore): BuiltinPlugi
       }
       ctx.provide('transport.offline', { ...cfg, store: activeStore })
       ctx.provide('session.provider', activeStore)
+      ctx.onDispose(() => { activeStore.close() })
       ctx.registerExtension('transport', {
         id: 'offline',
         plugin_id: 'builtin.transport.offline',

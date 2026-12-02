@@ -16,6 +16,8 @@ import type {
   AnalyzerKpi,
   AnalyzerOutput,
   AnalyzerRegistration,
+  WorkerAnalyzerSpec,
+  WorkerExporterSpec,
   BuiltinPlugin,
   ConfigSchema,
   ExporterOutput,
@@ -626,6 +628,23 @@ export class CordisHost {
     return { insights, kpis, notes };
   }
 
+  listRunnableAnalyzers(): WorkerAnalyzerSpec[] {
+    const analyzers = this.getExtensions<AnalyzerRegistration>('analyzer');
+    const out: WorkerAnalyzerSpec[] = [];
+    for (const reg of analyzers) {
+      const rec = this.records.get(reg.plugin_id);
+      const modulePath = rec?.external?.modulePath;
+      out.push({
+        plugin_id: reg.plugin_id,
+        analyzer_id: reg.id,
+        name: reg.name,
+        config: rec ? { ...rec.config } : {},
+        ...(modulePath ? { module_path: modulePath } : {}),
+      });
+    }
+    return out;
+  }
+
   private describeService(serviceName: string): string {
     for (const rec of this.records.values()) {
       if ((rec.meta.provides ?? []).includes(serviceName)) {
@@ -671,7 +690,9 @@ export class CordisHost {
         error: '「本地会话存储与加载」插件未启用，无法导出会话。请先在插件页确认该插件已启用。',
       };
     }
-    const data = await sp.getSessionForExport(req.session_id);
+    const hasWorkerExport = typeof sp.getSessionDir === 'function' && typeof sp.runSessionExport === 'function';
+    let data: Awaited<ReturnType<SessionProvider['getSessionForExport']>> | undefined;
+    const sessionDir = hasWorkerExport ? sp.getSessionDir!(req.session_id) : (data = await sp.getSessionForExport(req.session_id)).session_dir;
     const safeSessionId = req.session_id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'session';
     const ext = reg.default_ext || '.txt';
     let outPath = typeof req.out_path === 'string' ? req.out_path.trim() : '';
@@ -685,7 +706,7 @@ export class CordisHost {
       }
     }
     // Never allow exporter output path (including through symlinks) to overwrite or sit inside the source session directory
-    if (data.session_dir) {
+    if (sessionDir) {
       const resolveNearestReal = (target: string): string => {
         let cur = path.resolve(target);
         const tail: string[] = [];
@@ -703,7 +724,7 @@ export class CordisHost {
         }
         return tail.length > 0 ? path.join(base, ...tail) : base;
       };
-      const resolvedSess = resolveNearestReal(data.session_dir);
+      const resolvedSess = resolveNearestReal(sessionDir);
       const resolvedOut = resolveNearestReal(outPath);
       if (resolvedOut === resolvedSess || resolvedOut.startsWith(resolvedSess + path.sep)) {
         return {
@@ -719,6 +740,29 @@ export class CordisHost {
       ? (req as { timeout_ms?: number }).timeout_ms!
       : 30_000;
     try {
+      if (hasWorkerExport) {
+        const modulePath = rec?.external?.modulePath;
+        const spec: WorkerExporterSpec = {
+          plugin_id: reg.plugin_id,
+          exporter_id: reg.id,
+          name: reg.name,
+          config: rec ? { ...rec.config } : {},
+          exports_dir: this.paths.exportsDir,
+          ...(modulePath ? { module_path: modulePath } : {}),
+        };
+        return await withTimeout(
+          sp.runSessionExport!({
+            session_id: req.session_id,
+            exporter: spec,
+            out_path: outPath,
+            params: req.params ?? {},
+            timeout_ms: timeoutMs,
+          }),
+          timeoutMs,
+          `exporter ${reg.id}`,
+        );
+      }
+      if (!data) data = await sp.getSessionForExport(req.session_id);
       return await withTimeout(
         reg.run({
           action: 'export',
