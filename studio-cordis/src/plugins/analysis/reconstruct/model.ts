@@ -1095,7 +1095,170 @@ export function stageName(st: number): string {
   return STAGE_NAMES[st] ?? `STAGE_${st}`
 }
 
-export function reconstruct(ls: LoadedSession): Session {
+
+export interface ReconstructTimings {
+  sample_ids_ms: number
+  sample_graphs_ms: number
+}
+
+function minSampleId(set: Set<bigint>): bigint {
+  let mn: bigint | undefined
+  for (const k of set) {
+    if (mn === undefined || k < mn) mn = k
+  }
+  return mn ?? 0n
+}
+
+/** Propagate sample_ids along relations. Same rules as the previous
+ * `while (changed)` full-table scan: ids flow src→dst on every edge;
+ * SPAN_MAP also copies dst→src when src is still empty. Edges are
+ * applied in original `relations` order, including intra-pass cascade
+ * onto later edges, so `sample_ids` and `primary_sample_id` match the
+ * scan. A worklist visits only edges of dirty objects. */
+export function propagateSampleIds(s: {
+  objects: Map<bigint, ObjectNode>
+  object_order: bigint[]
+  relations?: Relation[]
+}): void {
+  const relations = s.relations ?? (() => {
+    const out: Relation[] = []
+    for (const oid of s.object_order) {
+      const obj = s.objects.get(oid)
+      if (!obj) continue
+      for (const r of obj.outgoing) out.push(r)
+    }
+    return out
+  })()
+  const n = relations.length
+  if (n === 0) return
+
+  const relIndex = new Map<Relation, number>()
+  for (let i = 0; i < n; i++) relIndex.set(relations[i]!, i)
+
+  const heap: number[] = []
+  const inHeap = new Uint8Array(n)
+  const pushHeap = (i: number): void => {
+    if (i < 0 || i >= n || inHeap[i] !== 0) return
+    inHeap[i] = 1
+    heap.push(i)
+    let k = heap.length - 1
+    while (k > 0) {
+      const p = (k - 1) >> 1
+      if (heap[p]! <= heap[k]!) break
+      const t = heap[p]!
+      heap[p] = heap[k]!
+      heap[k] = t
+      k = p
+    }
+  }
+  const popHeap = (): number => {
+    const top = heap[0]!
+    const last = heap.pop()!
+    inHeap[top] = 0
+    if (heap.length === 0) return top
+    heap[0] = last
+    let i = 0
+    for (;;) {
+      const l = i * 2 + 1
+      const r = l + 1
+      let s = i
+      if (l < heap.length && heap[l]! < heap[s]!) s = l
+      if (r < heap.length && heap[r]! < heap[s]!) s = r
+      if (s === i) break
+      const t = heap[i]!
+      heap[i] = heap[s]!
+      heap[s] = t
+      i = s
+    }
+    return top
+  }
+
+  const enqueueObjectEdges = (obj: ObjectNode, minIndex: number): void => {
+    for (const rel of obj.outgoing) {
+      const i = relIndex.get(rel)
+      if (i !== undefined && i >= minIndex) pushHeap(i)
+    }
+    for (const rel of obj.incoming) {
+      if (rel.rel_type !== REL_SPAN_MAP) continue
+      const i = relIndex.get(rel)
+      if (i !== undefined && i >= minIndex) pushHeap(i)
+    }
+  }
+
+  let dirty: ObjectNode[] = []
+  const dirtySet = new Set<bigint>()
+  const markDirty = (obj: ObjectNode): void => {
+    if (dirtySet.has(obj.object_id)) return
+    dirtySet.add(obj.object_id)
+    dirty.push(obj)
+  }
+
+  for (const oid of s.object_order) {
+    const obj = s.objects.get(oid)
+    if (obj && obj.sample_ids.size > 0) markDirty(obj)
+  }
+
+  while (dirty.length > 0) {
+    const batch = dirty
+    dirty = []
+    dirtySet.clear()
+    for (const obj of batch) enqueueObjectEdges(obj, 0)
+    while (heap.length > 0) {
+      const i = popHeap()
+      const rel = relations[i]!
+      const src = s.objects.get(rel.src_object_id)
+      const dst = s.objects.get(rel.dst_object_id)
+      if (!src || !dst) continue
+      const beforeDst = dst.sample_ids.size
+      for (const k of src.sample_ids) dst.sample_ids.add(k)
+      if (dst.sample_ids.size !== beforeDst) {
+        if (dst.primary_sample_id === 0n) dst.primary_sample_id = minSampleId(dst.sample_ids)
+        enqueueObjectEdges(dst, i + 1)
+        markDirty(dst)
+      }
+      if (src.sample_ids.size === 0 && dst.sample_ids.size > 0 && rel.rel_type === REL_SPAN_MAP) {
+        for (const k of dst.sample_ids) src.sample_ids.add(k)
+        src.primary_sample_id = minSampleId(src.sample_ids)
+        enqueueObjectEdges(src, i + 1)
+        markDirty(src)
+      }
+    }
+  }
+}
+
+/** Relations that touch a sample's objects, in original `s.relations` order.
+ * Walks existing incoming/outgoing indexes instead of scanning the global table. */
+export function relationsForSample(
+  objList: bigint[],
+  sidSet: Set<bigint>,
+  objects: Map<bigint, ObjectNode>,
+  relSeq: Map<Relation, number>,
+): Relation[] {
+  const picked: Relation[] = []
+  const seen = new Set<Relation>()
+  for (const oid of objList) {
+    const obj = objects.get(oid)
+    if (!obj) continue
+    for (const r of obj.incoming) {
+      if (seen.has(r)) continue
+      if (sidSet.has(r.src_object_id) || sidSet.has(r.dst_object_id)) {
+        seen.add(r)
+        picked.push(r)
+      }
+    }
+    for (const r of obj.outgoing) {
+      if (seen.has(r)) continue
+      if (sidSet.has(r.src_object_id) || sidSet.has(r.dst_object_id)) {
+        seen.add(r)
+        picked.push(r)
+      }
+    }
+  }
+  picked.sort((a, b) => (relSeq.get(a) ?? 0) - (relSeq.get(b) ?? 0))
+  return picked
+}
+
+export function reconstruct(ls: LoadedSession, timings?: ReconstructTimings): Session {
   const s = new Session(ls)
   const deduped = dedupAndDetectSeqGaps(ls.events)
   s.events = deduped.events
@@ -1300,34 +1463,9 @@ export function reconstruct(ls: LoadedSession): Session {
     }
   }
 
-  const minKey = (set: Set<bigint>): bigint => {
-    let mn: bigint | undefined
-    for (const k of set) {
-      if (mn === undefined || k < mn) mn = k
-    }
-    return mn ?? 0n
-  }
-
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const rel of s.relations) {
-      const src = s.objects.get(rel.src_object_id)
-      const dst = s.objects.get(rel.dst_object_id)
-      if (!src || !dst) continue
-      const before = dst.sample_ids.size
-      for (const k of src.sample_ids) dst.sample_ids.add(k)
-      if (dst.sample_ids.size !== before) {
-        if (dst.primary_sample_id === 0n) dst.primary_sample_id = minKey(dst.sample_ids)
-        changed = true
-      }
-      if (src.sample_ids.size === 0 && dst.sample_ids.size > 0 && rel.rel_type === REL_SPAN_MAP) {
-        for (const k of dst.sample_ids) src.sample_ids.add(k)
-        src.primary_sample_id = minKey(src.sample_ids)
-        changed = true
-      }
-    }
-  }
+  const tIds0 = performance.now()
+  propagateSampleIds(s)
+  if (timings) timings.sample_ids_ms = performance.now() - tIds0
 
   for (const oid of s.object_order) {
     const obj = s.objects.get(oid)!
@@ -1379,10 +1517,14 @@ export function reconstruct(ls: LoadedSession): Session {
   const partialManifest = truthy(s.manifest['partial_coverage'])
   const uncleanTail = isUncleanTail(ls)
 
+  const relSeq = new Map<Relation, number>()
+  for (let i = 0; i < s.relations.length; i++) relSeq.set(s.relations[i]!, i)
+
+  const tGraphs0 = performance.now()
   for (const sid of s.sample_order) {
     const objList = sampleObjs.get(sid)!
     const sidSet = new Set<bigint>(objList)
-    const sampleRels = s.relations.filter((r) => sidSet.has(r.src_object_id) || sidSet.has(r.dst_object_id))
+    const sampleRels = relationsForSample(objList, sidSet, s.objects, relSeq)
     const roots: bigint[] = []
     for (const oid of objList) {
       const hasIn = s.objects.get(oid)!.incoming.some((r) => sidSet.has(r.src_object_id))
@@ -1698,6 +1840,7 @@ export function reconstruct(ls: LoadedSession): Session {
     }
     s.samples.set(sid, sg)
   }
+  if (timings) timings.sample_graphs_ms = performance.now() - tGraphs0
 
   s.reorder_count = computeReorderCount(s)
   s.requeue_count = s.requeue_gso_count + s.requeue_bad_txq_count

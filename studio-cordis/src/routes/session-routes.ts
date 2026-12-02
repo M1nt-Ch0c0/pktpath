@@ -5,12 +5,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { buildPcapngBuffer } from '../plugins/analysis/export/pcapng.ts'
-import type { Session } from '../plugins/analysis/reconstruct/model.ts'
 import type { AnalysisHostLike, SessionProvider } from '../plugins/analysis/types.ts'
+import { stringifyJsonTimed } from '../plugins/analysis/open-path-timings.ts'
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  const body = JSON.stringify(payload)
+  const body = stringifyJsonTimed(payload)
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -56,6 +55,13 @@ function sessionIdFromBody(body: Record<string, unknown>): string {
   if (typeof body['id'] === 'string' && body['id'].trim() !== '') return body['id'].trim()
   if (typeof body['session_id'] === 'string' && body['session_id'].trim() !== '') return body['session_id'].trim()
   return ''
+}
+
+function parseIntParam(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return undefined
+  return Math.trunc(n)
 }
 
 function parseBoolParam(raw: string | null): boolean {
@@ -120,9 +126,36 @@ export async function handleSessionRoute(
         return true
       }
       const opened = await sp.openSession(dirPath)
+      // Open only registers the session and returns progress; list/plugins come from overview after reconstruct.
       sendJson(res, 200, { ok: true, ...opened })
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+    return true
+  }
+
+  if (method === 'GET' && pathname === '/api/session/open-progress') {
+    const sp = getProvider(host)
+    if (!sp) {
+      sendJson(res, 503, { ok: false, error: '「本地会话存储与加载」插件未启用，无法读取本地会话。请先在插件页确认该插件已启用。' })
+      return true
+    }
+    const id = sessionIdFromQuery(url)
+    if (!id) {
+      sendJson(res, 400, { ok: false, error: 'query parameter id is required' })
+      return true
+    }
+    try {
+      if (typeof sp.getOpenProgress !== 'function') {
+        sendJson(res, 503, { ok: false, error: 'open progress is unavailable' })
+        return true
+      }
+      const progress = await sp.getOpenProgress(id)
+      sendJson(res, 200, { ok: true, ...progress })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const status = msg.includes('not found') ? 404 : 400
+      sendJson(res, status, { ok: false, error: msg })
     }
     return true
   }
@@ -142,8 +175,12 @@ export async function handleSessionRoute(
       parseBoolParam(url.searchParams.get('refresh')) ||
       parseBoolParam(url.searchParams.get('force')) ||
       parseBoolParam(url.searchParams.get('reanalyze'))
+    const waitRaw = url.searchParams.get('wait')
+    const wait = waitRaw === null ? true : parseBoolParam(waitRaw)
+    const offset = parseIntParam(url.searchParams.get('offset'))
+    const limit = parseIntParam(url.searchParams.get('limit'))
     try {
-      const overview = await sp.getOverview(id, { forceReanalyze: force })
+      const overview = await sp.getOverview(id, { forceReanalyze: force, wait, offset, limit })
       sendJson(res, 200, { ok: true, ...overview })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -191,14 +228,12 @@ export async function handleSessionRoute(
     const redact = parseBoolParam(url.searchParams.get('redact'))
     const key = (url.searchParams.get('key') ?? '').trim()
     try {
-      const data = await sp.getSessionForExport(id)
-      const sess = data.session as Session | undefined
-      if (!sess) {
+      if (typeof sp.getPcapngBuffer !== 'function') {
         sendJson(res, 500, { ok: false, error: 'reconstructed session unavailable for pcapng export' })
         return true
       }
-      const { buffer } = buildPcapngBuffer(sess, redact, key)
-      const safe = sanitizeFileToken(data.session_id || id)
+      const { buffer } = await sp.getPcapngBuffer(id, redact, key)
+      const safe = sanitizeFileToken(id)
       const fname = redact ? `trace_${safe}_redacted.pcapng` : `trace_${safe}.pcapng`
       res.writeHead(200, {
         'Content-Type': 'application/x-pcapng',

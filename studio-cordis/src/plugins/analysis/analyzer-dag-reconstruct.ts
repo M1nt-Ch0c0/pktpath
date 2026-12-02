@@ -37,7 +37,6 @@ export const dagReconstructPlugin: BuiltinPlugin = {
     ],
   },
   apply(ctx: PluginContext, cfg: Record<string, unknown>): void {
-    const highlight = readBool(cfg, 'highlight_multi_branch', true)
     ctx.provide('analyzer.dag', { ...cfg })
 
     const reg: AnalyzerRegistration = {
@@ -46,18 +45,34 @@ export const dagReconstructPlugin: BuiltinPlugin = {
       name: '路径 DAG 重建',
       description: '配对队列入出队事件，重建多分支路径与血缘。',
       run(input: AnalyzerInput): AnalyzerOutput {
+        return runDagReconstruct(input, cfg)
+      },
+    }
+    ctx.registerExtension('analyzer', reg)
+  },
+}
+
+export function runDagReconstruct(input: AnalyzerInput, cfg: Record<string, unknown> = {}): AnalyzerOutput {
+        const highlight = readBool(cfg, 'highlight_multi_branch', true)
         const out: AnalyzerOutput = { insights: [], kpis: [], notes: [] }
         if (!highlight || !input.overview) return out
-        const rawSamples = input.overview['samples']
-        if (!Array.isArray(rawSamples)) return out
-
+        const agg =
+          typeof input.overview['sample_aggregates'] === 'object' && input.overview['sample_aggregates'] !== null
+            ? (input.overview['sample_aggregates'] as Record<string, unknown>)
+            : undefined
         const multiIDs: string[] = []
-        for (const item of rawSamples) {
-          if (typeof item !== 'object' || item === null) continue
-          const row = item as Record<string, unknown>
-          const bc = typeof row['branch_count'] === 'number' ? row['branch_count'] : 0
-          if (bc > 1 && row['sample_id'] !== undefined) {
-            multiIDs.push(String(row['sample_id']))
+        if (agg && Array.isArray(agg['multi_branch_sample_ids'])) {
+          for (const id of agg['multi_branch_sample_ids']) multiIDs.push(String(id))
+        } else {
+          const rawSamples = input.overview['samples']
+          if (!Array.isArray(rawSamples)) return out
+          for (const item of rawSamples) {
+            if (typeof item !== 'object' || item === null) continue
+            const row = item as Record<string, unknown>
+            const bc = typeof row['branch_count'] === 'number' ? row['branch_count'] : 0
+            if (bc > 1 && row['sample_id'] !== undefined) {
+              multiIDs.push(String(row['sample_id']))
+            }
           }
         }
         if (multiIDs.length > 0) {
@@ -102,8 +117,4 @@ export const dagReconstructPlugin: BuiltinPlugin = {
           }
         }
         return out
-      },
-    }
-    ctx.registerExtension('analyzer', reg)
-  },
 }

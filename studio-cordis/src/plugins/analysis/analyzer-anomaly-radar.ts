@@ -69,12 +69,6 @@ export const anomalyRadarPlugin: BuiltinPlugin = {
     ],
   },
   apply(ctx: PluginContext, cfg: Record<string, unknown>): void {
-    const warnMs = readNum(cfg, 'sojourn_warn_ms', 5)
-    let critMs = readNum(cfg, 'sojourn_crit_ms', 25)
-    if (critMs < warnMs) critMs = warnMs
-    const dropThresh = Math.trunc(readNum(cfg, 'drop_warn_count', 1))
-    const reqThresh = Math.trunc(readNum(cfg, 'requeue_warn_count', 1))
-
     ctx.provide('analyzer.anomaly-radar', { ...cfg })
 
     const reg: AnalyzerRegistration = {
@@ -83,24 +77,61 @@ export const anomalyRadarPlugin: BuiltinPlugin = {
       name: '异常雷达',
       description: '标出高排队时延、丢包和驱动重排样本。',
       run(input: AnalyzerInput): AnalyzerOutput {
+        return runAnomalyRadar(input, cfg)
+      },
+    }
+    ctx.registerExtension('analyzer', reg)
+  },
+}
+
+export function runAnomalyRadar(input: AnalyzerInput, cfg: Record<string, unknown> = {}): AnalyzerOutput {
+        const warnMs = readNum(cfg, 'sojourn_warn_ms', 5)
+        let critMs = readNum(cfg, 'sojourn_crit_ms', 25)
+        if (critMs < warnMs) critMs = warnMs
+        const dropThresh = Math.trunc(readNum(cfg, 'drop_warn_count', 1))
+        const reqThresh = Math.trunc(readNum(cfg, 'requeue_warn_count', 1))
         const out: AnalyzerOutput = { insights: [], kpis: [], notes: [] }
         const ov = input.overview
         if (!ov || typeof ov['stats'] !== 'object' || ov['stats'] === null) return out
 
         const st = ov['stats'] as Record<string, unknown>
         const rawSamples = Array.isArray(ov['samples']) ? (ov['samples'] as Array<Record<string, unknown>>) : []
+        const agg =
+          typeof ov['sample_aggregates'] === 'object' && ov['sample_aggregates'] !== null
+            ? (ov['sample_aggregates'] as Record<string, unknown>)
+            : undefined
 
         const slow: Array<{ id: string; ms: number }> = []
         let maxMs = 0
-        for (const s of rawSamples) {
-          const maxSojUs = typeof s['max_sojourn_us'] === 'number' ? s['max_sojourn_us'] : 0
-          const ms = maxSojUs / 1000.0
-          if (ms > maxMs) maxMs = ms
-          if (ms >= warnMs && s['sample_id'] !== undefined) {
-            slow.push({ id: String(s['sample_id']), ms })
+        let slowCount = 0
+        let sampleTotal = rawSamples.length
+        if (agg) {
+          sampleTotal = typeof agg['total'] === 'number' ? agg['total'] : sampleTotal
+          const maxSojUs = typeof agg['max_sojourn_us'] === 'number' ? agg['max_sojourn_us'] : 0
+          maxMs = maxSojUs / 1000.0
+          const warnUs = warnMs * 1000.0
+          const sojournUs = Array.isArray(agg['sojourn_us']) ? (agg['sojourn_us'] as number[]) : []
+          slowCount = sojournUs.filter((u) => typeof u === 'number' && u >= warnUs).length
+          const ranked = Array.isArray(agg['sojourn_ranked'])
+            ? (agg['sojourn_ranked'] as Array<Record<string, unknown>>)
+            : []
+          for (const row of ranked) {
+            const soj = typeof row['max_sojourn_us'] === 'number' ? row['max_sojourn_us'] : 0
+            const ms = soj / 1000.0
+            if (ms >= warnMs && row['sample_id'] !== undefined) slow.push({ id: String(row['sample_id']), ms })
           }
+        } else {
+          for (const s of rawSamples) {
+            const maxSojUs = typeof s['max_sojourn_us'] === 'number' ? s['max_sojourn_us'] : 0
+            const ms = maxSojUs / 1000.0
+            if (ms > maxMs) maxMs = ms
+            if (ms >= warnMs && s['sample_id'] !== undefined) {
+              slow.push({ id: String(s['sample_id']), ms })
+            }
+          }
+          slow.sort((a, b) => b.ms - a.ms)
+          slowCount = slow.length
         }
-        slow.sort((a, b) => b.ms - a.ms)
 
         let hotQueue = ''
         let hotP95Ms = 0
@@ -113,11 +144,11 @@ export const anomalyRadarPlugin: BuiltinPlugin = {
           }
         }
 
-        if (slow.length > 0) {
+        if (slowCount > 0) {
           const sev = maxMs >= critMs ? 'critical' : 'warn'
           const topIDs = slow.slice(0, 8).map((x) => x.id)
           const qHint = hotQueue !== '' ? `，最慢队列 ${hotQueue} (P95=${hotP95Ms.toFixed(2)} ms)` : ''
-          const summary = `${slow.length} 个样本驻留 ≥ ${warnMs.toFixed(1)} ms（峰值 ${maxMs.toFixed(2)} ms${qHint}）。`
+          const summary = `${slowCount} 个样本驻留 ≥ ${warnMs.toFixed(1)} ms（峰值 ${maxMs.toFixed(2)} ms${qHint}）。`
           out.insights.push({
             id: 'radar.high_sojourn',
             plugin_id: 'builtin.analyzer.anomaly-radar',
@@ -138,9 +169,15 @@ export const anomalyRadarPlugin: BuiltinPlugin = {
         const drops = typeof endpoints['DROP'] === 'number' ? endpoints['DROP'] : 0
         if (drops >= dropThresh) {
           const dropIDs: string[] = []
-          for (const s of rawSamples) {
-            if (s['endpoint'] === 'DROP' && s['sample_id'] !== undefined && dropIDs.length < 8) {
-              dropIDs.push(String(s['sample_id']))
+          if (agg && Array.isArray(agg['drop_sample_ids'])) {
+            for (const id of agg['drop_sample_ids']) {
+              if (dropIDs.length < 8) dropIDs.push(String(id))
+            }
+          } else {
+            for (const s of rawSamples) {
+              if (s['endpoint'] === 'DROP' && s['sample_id'] !== undefined && dropIDs.length < 8) {
+                dropIDs.push(String(s['sample_id']))
+              }
             }
           }
           const summary = `共 ${drops} 条分支在协议栈或队列中丢弃。`
@@ -162,9 +199,15 @@ export const anomalyRadarPlugin: BuiltinPlugin = {
         const reqBadTxq = typeof st['requeue_bad_txq_count'] === 'number' ? st['requeue_bad_txq_count'] : 0
         if (requeueCount >= reqThresh) {
           const reqIDs: string[] = []
-          for (const s of rawSamples) {
-            if (s['requeued'] === true && s['sample_id'] !== undefined && reqIDs.length < 8) {
-              reqIDs.push(String(s['sample_id']))
+          if (agg && Array.isArray(agg['requeue_sample_ids'])) {
+            for (const id of agg['requeue_sample_ids']) {
+              if (reqIDs.length < 8) reqIDs.push(String(id))
+            }
+          } else {
+            for (const s of rawSamples) {
+              if (s['requeued'] === true && s['sample_id'] !== undefined && reqIDs.length < 8) {
+                reqIDs.push(String(s['sample_id']))
+              }
             }
           }
           const summary = `共 ${requeueCount} 次 NETDEV_TX_BUSY 重排（GSO=${reqGso} / BadTXQ=${reqBadTxq}）。`
@@ -243,8 +286,8 @@ export const anomalyRadarPlugin: BuiltinPlugin = {
           })
         }
 
-        if (out.insights.length === 0 && rawSamples.length > 0) {
-          const summary = `共 ${rawSamples.length} 个样本，最大驻留 ${maxMs.toFixed(2)} ms（阈值 ${warnMs.toFixed(1)} ms），丢包与重排：${zeroHitVerdict}。`
+        if (out.insights.length === 0 && sampleTotal > 0) {
+          const summary = `共 ${sampleTotal} 个样本，最大驻留 ${maxMs.toFixed(2)} ms（阈值 ${warnMs.toFixed(1)} ms），丢包与重排：${zeroHitVerdict}。`
           out.insights.push({
             id: 'radar.healthy',
             plugin_id: 'builtin.analyzer.anomaly-radar',
@@ -276,8 +319,4 @@ export const anomalyRadarPlugin: BuiltinPlugin = {
           tone,
         })
         return out
-      },
-    }
-    ctx.registerExtension('analyzer', reg)
-  },
 }

@@ -468,7 +468,11 @@
     const bar = $('#pluginInsightsBar');
     if (bar) {
       const insights = (overview && Array.isArray(overview.plugin_insights)) ? overview.plugin_insights : [];
-      if (!insights.length) {
+      const insightsPending = overview && (overview.insights_status === 'pending' || overview.status === 'opening');
+      if (insightsPending && !insights.length) {
+        bar.hidden = false;
+        bar.innerHTML = '<div class="insight-card"><div class="ins-body">说明还在整理</div></div>';
+      } else if (!insights.length) {
         bar.hidden = true;
         bar.innerHTML = '';
       } else {

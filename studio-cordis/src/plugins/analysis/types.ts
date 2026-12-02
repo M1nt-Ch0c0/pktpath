@@ -74,9 +74,24 @@ export interface SessionExportData {
 export interface SessionProvider {
   listSessions(): Promise<SessionSummary[]>
   openSession(dirPath: string): Promise<OpenedSessionMeta>
-  getOverview(sessionId: string, opts?: { forceReanalyze?: boolean }): Promise<Record<string, unknown>>
+  getOverview(sessionId: string, opts?: {
+    forceReanalyze?: boolean
+    wait?: boolean
+    offset?: number
+    limit?: number
+  }): Promise<Record<string, unknown>>
   getSample(sessionId: string, sampleId: string): Promise<Record<string, unknown>>
   getSessionForExport(sessionId: string): Promise<SessionExportData>
+  getSessionDir?(sessionId: string): string
+  runSessionExport?(req: {
+    session_id: string
+    exporter: WorkerExporterSpec
+    out_path: string
+    params: Record<string, unknown>
+    timeout_ms?: number
+  }): Promise<ExporterOutput>
+  getOpenProgress?(sessionId: string): Promise<Record<string, unknown>>
+  getPcapngBuffer?(sessionId: string, redact?: boolean, key?: string): Promise<{ buffer: Buffer; exportedPackets?: number }>
   invalidateAnalysisCache(sessionId?: string): void
 }
 
@@ -125,6 +140,23 @@ export interface AnalyzerRegistration {
   name: string
   description?: string
   run: (input: AnalyzerInput) => Promise<AnalyzerOutput> | AnalyzerOutput
+}
+
+export interface WorkerAnalyzerSpec {
+  plugin_id: string
+  analyzer_id: string
+  name: string
+  config: Record<string, unknown>
+  module_path?: string
+}
+
+export interface WorkerExporterSpec {
+  plugin_id: string
+  exporter_id: string
+  name: string
+  config: Record<string, unknown>
+  module_path?: string
+  exports_dir: string
 }
 
 export interface ExporterInput {
@@ -195,6 +227,7 @@ export interface AnalysisHostLike {
     overview: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<AnalyzerOutput>
+  listRunnableAnalyzers?(): WorkerAnalyzerSpec[]
   runExport?(req: {
     exporter_id: string
     session_id: string
