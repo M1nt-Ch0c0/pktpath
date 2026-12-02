@@ -121,6 +121,21 @@ jobs:
           path: ${{ runner.temp }}/pktpath-node-cache
           key: node-v24.22.1-win-x64-d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5
 
+      # windows-latest (currently windows-2025-vs2026) does not ship makensis.
+      # The wave3 installer job added NSIS packaging but never installed NSIS,
+      # so official preview-20261127 CI failed the same way.
+      - name: Install NSIS (makensis)
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          $makensis = Join-Path $nsisDir "makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) {
+            throw "NSIS installed but makensis.exe was not found at $makensis"
+          }
+          $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $makensis /VERSION
+
       - name: Package unified Windows x64 NSIS installer & standalone collectors
         shell: pwsh
         env:
